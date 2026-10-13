@@ -23,12 +23,14 @@ namespace ArchipelagoIntegration
         private readonly ScienceService _scienceService;
         private readonly ArchipelagoSaveData _saveData;
         private readonly ApTextInputGuard _textInputGuard;
+        private readonly ApEventLogPanel _eventLogPanel;
 
         private VisualElement _root;
         private Label _scienceLabel;
         private Label _statusLabel;
         private Label _skipsLabel;
         private Label _pendingGoodsLabel;
+        private Button _logVisibilityButton;
         private Label _placeholder;
 
         private VisualElement _branchContainer;
@@ -50,8 +52,10 @@ namespace ArchipelagoIntegration
             ScienceService scienceService,
             ArchipelagoSaveData saveData,
             InputBlocker inputBlocker,
-            InputService inputService)
+            InputService inputService,
+            ApEventLogPanel eventLogPanel)
         {
+            _eventLogPanel = eventLogPanel;
             _uiLayout = uiLayout;
             _visualElementLoader = visualElementLoader;
             _scienceService = scienceService;
@@ -88,6 +92,14 @@ namespace ArchipelagoIntegration
             var statusParent = _statusLabel.parent;
             statusParent.Insert(statusParent.IndexOf(_statusLabel) + 1, _pendingGoodsLabel);
             UpdatePendingGoodsLabel();
+
+            // Show/hide switch for the whole AP log panel, below the status lines
+            _logVisibilityButton = new Button(ToggleLogVisibility);
+            _logVisibilityButton.AddToClassList("ap-connect__button");
+            _logVisibilityButton.AddToClassList("ap-connect__button--secondary");
+            _logVisibilityButton.style.marginTop = 4;
+            statusParent.Insert(statusParent.IndexOf(_pendingGoodsLabel) + 1, _logVisibilityButton);
+            UpdateLogVisibilityButton();
 
             _branchContainer = _root.Q<VisualElement>("BranchContainer");
             _branchContainer.style.display = DisplayStyle.None;
@@ -383,6 +395,17 @@ namespace ArchipelagoIntegration
             Debug.Log($"[Archipelago] Shop skip: {entry.Path}-{entry.Index + 1} " +
                       $"(loc={entry.Slot.LocationId}, skips remaining={_saveData.SkipsAvailable})");
             RefreshAll();
+        }
+
+        private void ToggleLogVisibility()
+        {
+            _eventLogPanel.Hidden = !_eventLogPanel.Hidden;
+            UpdateLogVisibilityButton();
+        }
+
+        private void UpdateLogVisibilityButton()
+        {
+            _logVisibilityButton.text = _eventLogPanel.Hidden ? "AP log: Hidden" : "AP log: Shown";
         }
 
         // =================================================================

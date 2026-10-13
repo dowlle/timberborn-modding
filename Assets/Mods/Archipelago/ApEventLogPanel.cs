@@ -21,6 +21,7 @@ namespace ArchipelagoIntegration
         private const int MaxMessages = 200;
         private const float BottomTolerance = 4f;
         private const string OwnFeedPrefKey = "Archipelago.EventLog.OwnFeedOnly";
+        private const string HiddenPrefKey = "Archipelago.EventLog.Hidden";
         private const string CollapsedClass = "ap-log__wrapper--collapsed";
         private const string ActiveFilterClass = "ap-log__filter--active";
         private const string ActiveTabClass = "ap-log__tab--active";
@@ -62,8 +63,26 @@ namespace ArchipelagoIntegration
         private bool _ownFeedOnly;
         private bool _showMilestones;
         private bool _openMilestonesOnly;
+        private bool _hidden = PlayerPrefs.GetInt(HiddenPrefKey, 0) == 1;
         private bool _stickToBottom = true;
         private string _milestoneLayoutKey;
+
+        /// <summary>
+        /// Hides the whole log panel (not just collapsed). Messages keep arriving while hidden,
+        /// so showing it again shows recent history. The choice is remembered between sessions.
+        /// </summary>
+        public bool Hidden
+        {
+            get => _hidden;
+            set
+            {
+                if (_hidden == value) return;
+                _hidden = value;
+                PlayerPrefs.SetInt(HiddenPrefKey, _hidden ? 1 : 0);
+                PlayerPrefs.Save();
+                ApplyHidden();
+            }
+        }
 
         public ApEventLogPanel(
             UILayout uiLayout,
@@ -127,6 +146,8 @@ namespace ArchipelagoIntegration
                 _scrollView.verticalScroller.valueChanged += OnScrollValueChanged;
                 _scrollView.contentContainer.RegisterCallback<GeometryChangedEvent>(OnContentGeometryChanged);
             }
+
+            ApplyHidden();
 
             ArchipelagoManager.OnLogMessage += AddMessage;
 
@@ -205,6 +226,14 @@ namespace ArchipelagoIntegration
             });
         }
 
+        private void ApplyHidden()
+        {
+            if (_root == null) return;
+            _root.style.display = _hidden ? DisplayStyle.None : DisplayStyle.Flex;
+            // Showing again refreshes the open tab: scroll the log or rebuild the milestones.
+            if (!_hidden) ApplyTab();
+        }
+
         private void ToggleFilter()
         {
             if (_showMilestones)
@@ -278,7 +307,7 @@ namespace ArchipelagoIntegration
 
         private void RefreshMilestones()
         {
-            if (_milestoneScrollView == null || !_showMilestones || _collapsed) return;
+            if (_milestoneScrollView == null || !_showMilestones || _collapsed || _hidden) return;
 
             var milestones = _milestoneTracker.Milestones;
             var rows = milestones
