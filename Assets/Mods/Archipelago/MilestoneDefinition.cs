@@ -96,6 +96,12 @@ namespace ArchipelagoIntegration
             { "Metal Parts",       "MetalPart" },
             { "Coffee",            "Coffee" },
             { "Grease",            "Grease" },
+            { "Carrots",           "Carrot" },
+            { "Sunflower Seeds",   "SunflowerSeeds" },
+            { "Grilled Chestnuts", "GrilledChestnut" },
+            { "Grilled Spadderdock", "GrilledSpadderdock" },
+            { "Fermented Mushroom", "FermentedMushroom" },
+            { "Algae Rations",     "AlgaeRation" },
         };
 
         private static readonly Regex ReachPattern = new(@"Reach \d+ (.+)$");

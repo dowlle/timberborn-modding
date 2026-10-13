@@ -100,8 +100,20 @@ public static class MilestoneCodecTests
             { "Resource: Reach 50 Coffee",             "Coffee" },
             { "Resource: Reach 10 Grease",             "Grease" },
             { "Resource: Reach 25 Grease",             "Grease" },
+            { "Resource: Reach 50 Carrots",            "Carrot" },
+            { "Resource: Reach 100 Carrots",           "Carrot" },
+            { "Resource: Reach 25 Sunflower Seeds",    "SunflowerSeeds" },
+            { "Resource: Reach 50 Sunflower Seeds",    "SunflowerSeeds" },
+            { "Resource: Reach 25 Grilled Chestnuts",  "GrilledChestnut" },
+            { "Resource: Reach 50 Grilled Chestnuts",  "GrilledChestnut" },
+            { "Resource: Reach 25 Grilled Spadderdock", "GrilledSpadderdock" },
+            { "Resource: Reach 50 Grilled Spadderdock", "GrilledSpadderdock" },
+            { "Resource: Reach 25 Fermented Mushroom", "FermentedMushroom" },
+            { "Resource: Reach 50 Fermented Mushroom", "FermentedMushroom" },
+            { "Resource: Reach 10 Algae Rations",      "AlgaeRation" },
+            { "Resource: Reach 25 Algae Rations",      "AlgaeRation" },
         };
-        Check(expected.Count == 84, "all 84 resource milestone locations listed");
+        Check(expected.Count == 96, "all 96 resource milestone locations listed");
         foreach (var pair in expected)
             Check(MilestoneCodec.GoodIdFromName(pair.Key) == pair.Value,
                 pair.Key + " resolves to " + MilestoneCodec.GoodIdFromName(pair.Key) + ", expected " + pair.Value);
