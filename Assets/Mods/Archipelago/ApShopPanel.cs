@@ -150,6 +150,8 @@ namespace ArchipelagoIntegration
                 _slotField.value = PlayerPrefs.GetString("AP_Slot", "");
             }
 
+            ApplyLaunchArgs();
+
             _connectButton.RegisterCallback<ClickEvent>(_ => OnConnectClicked());
             _disconnectButton.RegisterCallback<ClickEvent>(_ => OnDisconnectClicked());
 
@@ -532,6 +534,42 @@ namespace ArchipelagoIntegration
         // =================================================================
         // Connection logic (merged from ArchipelagoConnectPanel)
         // =================================================================
+
+        // Set once per game process: the launch arguments describe the session the
+        // player just started, not every save they load afterwards.
+        private static bool _launchArgsConsumed;
+
+        /// <summary>
+        /// Prefills the connect fields from the launcher's --ap-* arguments, over the
+        /// save binding and PlayerPrefs. It never connects: the player still presses
+        /// Connect, so launching cannot switch a save to another slot on its own.
+        /// If the save is bound to a different slot, the fields still show the launch
+        /// values but the status line names the bound slot so the mismatch is visible.
+        /// </summary>
+        private void ApplyLaunchArgs()
+        {
+            if (_launchArgsConsumed) return;
+            _launchArgsConsumed = true;
+
+            var launch = ApLaunchArgs.Current;
+            if (launch == null) return;
+
+            if (!string.IsNullOrEmpty(launch.Host)) _hostField.value = launch.Host;
+            if (launch.Port > 0) _portField.value = launch.Port.ToString();
+            if (!string.IsNullOrEmpty(launch.Slot)) _slotField.value = launch.Slot;
+            if (launch.Password != null) _passwordField.value = launch.Password;
+            Debug.Log($"[Archipelago] Connect fields prefilled from launch arguments (host={launch.Host}, port={launch.Port}, slot={launch.Slot}).");
+
+            bool boundToOther = !string.IsNullOrEmpty(_saveData.SavedSlot)
+                && !string.IsNullOrEmpty(launch.Slot)
+                && !string.Equals(_saveData.SavedSlot, launch.Slot, System.StringComparison.Ordinal);
+            if (_connectionStatusLabel != null)
+            {
+                _connectionStatusLabel.text = boundToOther
+                    ? $"Launch slot '{launch.Slot}' differs from this save's slot '{_saveData.SavedSlot}'. Load a matching save or start a new colony."
+                    : "Connection details filled in from the launcher. Press Connect.";
+            }
+        }
 
         private void OnConnectClicked()
         {
