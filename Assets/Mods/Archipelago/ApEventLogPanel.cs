@@ -18,6 +18,7 @@ namespace ArchipelagoIntegration
         private const int MaxMessages = 200;
         private const float BottomTolerance = 4f;
         private const string OwnFeedPrefKey = "Archipelago.EventLog.OwnFeedOnly";
+        private const string HiddenPrefKey = "Archipelago.EventLog.Hidden";
         private const string CollapsedClass = "ap-log__wrapper--collapsed";
         private const string ActiveFilterClass = "ap-log__filter--active";
 
@@ -31,7 +32,25 @@ namespace ArchipelagoIntegration
         private Button _filterButton;
         private bool _collapsed;
         private bool _ownFeedOnly;
+        private bool _hidden = PlayerPrefs.GetInt(HiddenPrefKey, 0) == 1;
         private bool _stickToBottom = true;
+
+        /// <summary>
+        /// Hides the whole log panel (not just collapsed). Messages keep arriving while hidden,
+        /// so showing it again shows recent history. The choice is remembered between sessions.
+        /// </summary>
+        public bool Hidden
+        {
+            get => _hidden;
+            set
+            {
+                if (_hidden == value) return;
+                _hidden = value;
+                PlayerPrefs.SetInt(HiddenPrefKey, _hidden ? 1 : 0);
+                PlayerPrefs.Save();
+                ApplyHidden();
+            }
+        }
 
         public ApEventLogPanel(
             UILayout uiLayout,
@@ -79,6 +98,8 @@ namespace ArchipelagoIntegration
                 _scrollView.verticalScroller.valueChanged += OnScrollValueChanged;
                 _scrollView.contentContainer.RegisterCallback<GeometryChangedEvent>(OnContentGeometryChanged);
             }
+
+            ApplyHidden();
 
             ArchipelagoManager.OnLogMessage += AddMessage;
 
@@ -155,6 +176,17 @@ namespace ArchipelagoIntegration
                 var scroller = _scrollView.verticalScroller;
                 scroller.value = scroller.highValue;
             });
+        }
+
+        private void ApplyHidden()
+        {
+            if (_root == null) return;
+            _root.style.display = _hidden ? DisplayStyle.None : DisplayStyle.Flex;
+            if (!_hidden)
+            {
+                _stickToBottom = true;
+                if (_scrollView != null) ScrollToBottomLater();
+            }
         }
 
         private void ToggleOwnFeed()
