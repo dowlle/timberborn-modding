@@ -494,6 +494,20 @@ namespace ArchipelagoIntegration
                 }
             }
 
+            // Saves from before 0.1.1 have milestones without requirements; take them
+            // from slot_data so the milestones tab can show which ones are in logic.
+            if (Milestones != null && Milestones.Count > 0 && slotData != null
+                && Milestones.Any(m => m.Requires == null)
+                && slotData.TryGetValue("milestones", out var requiresObj))
+            {
+                var fromSlot = ApMilestoneTracker.ParseFromSlotData(requiresObj)
+                    .Where(m => m.Requires != null)
+                    .ToDictionary(m => m.LocationId, m => m.Requires);
+                foreach (var m in Milestones)
+                    if (m.Requires == null && fromSlot.TryGetValue(m.LocationId, out var requires))
+                        m.Requires = requires;
+            }
+
             // Parse milestone definitions from slot_data if we don't already have them
             if ((Milestones == null || Milestones.Count == 0) && slotData != null)
             {

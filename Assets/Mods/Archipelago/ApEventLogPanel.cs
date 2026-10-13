@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Timberborn.CoreUI;
 using Timberborn.SingletonSystem;
 using Timberborn.UILayoutSystem;
@@ -10,8 +11,10 @@ namespace ArchipelagoIntegration
 {
     /// <summary>
     /// Collapsible AP event log panel on the right side of the screen.
-    /// Displays server messages, item receives, and connection events with timestamps,
-    /// colored like the Archipelago text client, with an optional own-feed filter.
+    /// The Log tab displays server messages, item receives, and connection events with
+    /// timestamps, colored like the Archipelago text client, with an optional own-feed
+    /// filter. The Milestones tab lists the milestones with their progress and marks
+    /// the open ones that are in logic.
     /// </summary>
     public class ApEventLogPanel : ILoadableSingleton, IUnloadableSingleton
     {
@@ -20,25 +23,58 @@ namespace ArchipelagoIntegration
         private const string OwnFeedPrefKey = "Archipelago.EventLog.OwnFeedOnly";
         private const string CollapsedClass = "ap-log__wrapper--collapsed";
         private const string ActiveFilterClass = "ap-log__filter--active";
+        private const string ActiveTabClass = "ap-log__tab--active";
+        private const string MilestonesTabPrefKey = "Archipelago.EventLog.MilestonesTab";
+        private const string OpenOnlyPrefKey = "Archipelago.EventLog.OpenMilestonesOnly";
+        private const long MilestoneRefreshMs = 2000;
+
+        // Status marks in the milestones tab.
+        private const string InLogicColor = "#E8C25A";
+        private const string OutOfLogicColor = "#7A7060";
+        private const string DoneColor = "#6FAF5F";
+        private const string UnknownColor = "#C8BEA0";
+        private const string Dot = "\u25CF";
+
+        private static readonly (string Type, string Title)[] MilestoneGroups =
+        {
+            ("population", "Population"),
+            ("wellbeing", "Well-being"),
+            ("survival", "Survival"),
+            ("wonder", "Wonder"),
+            ("resource", "Resources"),
+        };
 
         private readonly UILayout _uiLayout;
         private readonly VisualElementLoader _visualElementLoader;
+        private readonly ApMilestoneTracker _milestoneTracker;
+        private readonly ArchipelagoSaveData _saveData;
         private readonly List<ApLogEntry> _entries = new();
+        private readonly Dictionary<long, Label> _milestoneProgressLabels = new();
 
         private VisualElement _root;
         private ScrollView _scrollView;
         private Button _toggleButton;
         private Button _filterButton;
+        private Button _logTab;
+        private Button _milestonesTab;
+        private ScrollView _milestoneScrollView;
         private bool _collapsed;
         private bool _ownFeedOnly;
+        private bool _showMilestones;
+        private bool _openMilestonesOnly;
         private bool _stickToBottom = true;
+        private string _milestoneLayoutKey;
 
         public ApEventLogPanel(
             UILayout uiLayout,
-            VisualElementLoader visualElementLoader)
+            VisualElementLoader visualElementLoader,
+            ApMilestoneTracker milestoneTracker,
+            ArchipelagoSaveData saveData)
         {
             _uiLayout = uiLayout;
             _visualElementLoader = visualElementLoader;
+            _milestoneTracker = milestoneTracker;
+            _saveData = saveData;
         }
 
         public void Load()
@@ -70,9 +106,21 @@ namespace ArchipelagoIntegration
                 _toggleButton.clicked += ToggleCollapse;
 
             _ownFeedOnly = PlayerPrefs.GetInt(OwnFeedPrefKey, 0) == 1;
+            _openMilestonesOnly = PlayerPrefs.GetInt(OpenOnlyPrefKey, 1) == 1;
             if (_filterButton != null)
-                _filterButton.clicked += ToggleOwnFeed;
-            UpdateFilterButton();
+                _filterButton.clicked += ToggleFilter;
+
+            _milestoneScrollView = _root.Q<ScrollView>("MilestoneScrollView");
+            _logTab = _root.Q<Button>("LogTab");
+            _milestonesTab = _root.Q<Button>("MilestonesTab");
+            if (_logTab != null)
+                _logTab.clicked += () => ShowTab(false);
+            if (_milestonesTab != null)
+                _milestonesTab.clicked += () => ShowTab(true);
+            _showMilestones = _milestoneScrollView != null
+                && PlayerPrefs.GetInt(MilestonesTabPrefKey, 0) == 1;
+            ApplyTab();
+            _milestoneScrollView?.schedule.Execute(RefreshMilestones).Every(MilestoneRefreshMs);
 
             if (_scrollView != null)
             {
@@ -157,8 +205,19 @@ namespace ArchipelagoIntegration
             });
         }
 
-        private void ToggleOwnFeed()
+        private void ToggleFilter()
         {
+            if (_showMilestones)
+            {
+                _openMilestonesOnly = !_openMilestonesOnly;
+                PlayerPrefs.SetInt(OpenOnlyPrefKey, _openMilestonesOnly ? 1 : 0);
+                PlayerPrefs.Save();
+                UpdateFilterButton();
+                _milestoneLayoutKey = null;
+                RefreshMilestones();
+                return;
+            }
+
             _ownFeedOnly = !_ownFeedOnly;
             PlayerPrefs.SetInt(OwnFeedPrefKey, _ownFeedOnly ? 1 : 0);
             PlayerPrefs.Save();
@@ -169,22 +228,171 @@ namespace ArchipelagoIntegration
         private void UpdateFilterButton()
         {
             if (_filterButton == null) return;
-            _filterButton.text = _ownFeedOnly ? "Show: Mine" : "Show: All";
-            _filterButton.EnableInClassList(ActiveFilterClass, _ownFeedOnly);
+            bool active = _showMilestones ? _openMilestonesOnly : _ownFeedOnly;
+            _filterButton.text = _showMilestones
+                ? (_openMilestonesOnly ? "Show: Open" : "Show: All")
+                : (_ownFeedOnly ? "Show: Mine" : "Show: All");
+            _filterButton.EnableInClassList(ActiveFilterClass, active);
+        }
+
+        // =================================================================
+        // Tabs
+        // =================================================================
+
+        private void ShowTab(bool milestones)
+        {
+            if (_milestoneScrollView == null) return;
+            _showMilestones = milestones;
+            PlayerPrefs.SetInt(MilestonesTabPrefKey, milestones ? 1 : 0);
+            PlayerPrefs.Save();
+            if (_collapsed) ToggleCollapse();
+            else ApplyTab();
+        }
+
+        private void ApplyTab()
+        {
+            bool open = !_collapsed;
+            if (_scrollView != null)
+                _scrollView.style.display = open && !_showMilestones ? DisplayStyle.Flex : DisplayStyle.None;
+            if (_milestoneScrollView != null)
+                _milestoneScrollView.style.display = open && _showMilestones ? DisplayStyle.Flex : DisplayStyle.None;
+            _logTab?.EnableInClassList(ActiveTabClass, !_showMilestones);
+            _milestonesTab?.EnableInClassList(ActiveTabClass, _showMilestones);
+            UpdateFilterButton();
+            if (open && _showMilestones)
+            {
+                RefreshMilestones();
+            }
+            else if (open && _scrollView != null)
+            {
+                _stickToBottom = true;
+                ScrollToBottomLater();
+            }
+        }
+
+        // =================================================================
+        // Milestones tab
+        // =================================================================
+
+        private enum MilestoneState { InLogic, Unknown, OutOfLogic, Done }
+
+        private void RefreshMilestones()
+        {
+            if (_milestoneScrollView == null || !_showMilestones || _collapsed) return;
+
+            var milestones = _milestoneTracker.Milestones;
+            var rows = milestones
+                .Select(m => (Milestone: m, State: StateOf(m)))
+                .Where(r => !_openMilestonesOnly || r.State != MilestoneState.Done)
+                .ToList();
+
+            // Rebuild when the rows or their states change; otherwise only refresh the counts.
+            var layoutKey = $"{milestones.Count}:" + string.Join(",",
+                rows.Select(r => $"{r.Milestone.LocationId}={(int)r.State}"));
+            if (layoutKey != _milestoneLayoutKey)
+            {
+                _milestoneLayoutKey = layoutKey;
+                BuildMilestoneRows(milestones, rows);
+            }
+
+            foreach (var (m, state) in rows)
+            {
+                if (state != MilestoneState.Done
+                    && _milestoneProgressLabels.TryGetValue(m.LocationId, out var label))
+                    label.text = _milestoneTracker.ProgressText(m);
+            }
+        }
+
+        private MilestoneState StateOf(MilestoneDefinition m)
+        {
+            if (_milestoneTracker.IsChecked(m.LocationId)) return MilestoneState.Done;
+            return MilestoneLogic.IsInLogic(m.Requires, _saveData.ReceivedItems) switch
+            {
+                true => MilestoneState.InLogic,
+                false => MilestoneState.OutOfLogic,
+                _ => MilestoneState.Unknown,
+            };
+        }
+
+        private void BuildMilestoneRows(IReadOnlyList<MilestoneDefinition> all,
+                                        List<(MilestoneDefinition Milestone, MilestoneState State)> rows)
+        {
+            _milestoneScrollView.Clear();
+            _milestoneProgressLabels.Clear();
+
+            if (all.Count == 0)
+            {
+                _milestoneScrollView.Add(MilestoneLabel("Connect to load the milestones.", "ap-log__message"));
+                return;
+            }
+
+            _milestoneScrollView.Add(MilestoneLabel(
+                $"<color={InLogicColor}>{Dot}</color> in logic   " +
+                $"<color={OutOfLogicColor}>{Dot}</color> not yet   " +
+                $"<color={DoneColor}>{Dot}</color> done", "ap-log__milestone-legend"));
+
+            foreach (var (type, title) in MilestoneGroups)
+            {
+                var ofType = all.Where(m => m.Type == type).ToList();
+                if (ofType.Count == 0) continue;
+                int done = ofType.Count(m => _milestoneTracker.IsChecked(m.LocationId));
+                _milestoneScrollView.Add(MilestoneLabel($"{title}  {done} / {ofType.Count}",
+                                                        "ap-log__milestone-group"));
+
+                foreach (var (m, state) in rows.Where(r => r.Milestone.Type == type)
+                                               .OrderBy(r => r.State))
+                    _milestoneScrollView.Add(MilestoneRow(m, state));
+            }
+
+            if (_openMilestonesOnly && rows.Count == 0)
+                _milestoneScrollView.Add(MilestoneLabel("All milestones are done.", "ap-log__message"));
+        }
+
+        private VisualElement MilestoneRow(MilestoneDefinition m, MilestoneState state)
+        {
+            string color = state switch
+            {
+                MilestoneState.InLogic => InLogicColor,
+                MilestoneState.OutOfLogic => OutOfLogicColor,
+                MilestoneState.Done => DoneColor,
+                _ => UnknownColor,
+            };
+            var row = new VisualElement();
+            row.AddToClassList("ap-log__milestone");
+            if (state == MilestoneState.OutOfLogic || state == MilestoneState.Done)
+                row.AddToClassList("ap-log__milestone--dim");
+
+            row.Add(MilestoneLabel($"<color={color}>{Dot}</color> {ShortName(m.Name)}",
+                                   "ap-log__milestone-name"));
+            var progress = MilestoneLabel(state == MilestoneState.Done ? "" : _milestoneTracker.ProgressText(m),
+                                          "ap-log__milestone-progress");
+            row.Add(progress);
+            if (state != MilestoneState.Done)
+                _milestoneProgressLabels[m.LocationId] = progress;
+            return row;
+        }
+
+        private static Label MilestoneLabel(string text, string cssClass)
+        {
+            var label = new Label(text) { enableRichText = true };
+            label.AddToClassList(cssClass);
+            return label;
+        }
+
+        // "Resource: Reach 500 Logs" -> "Reach 500 Logs"; the group title names the type.
+        private static string ShortName(string name)
+        {
+            int colon = name.IndexOf(": ", StringComparison.Ordinal);
+            return colon >= 0 ? name.Substring(colon + 2) : name;
         }
 
         private void ToggleCollapse()
         {
             _collapsed = !_collapsed;
-            _scrollView.style.display = _collapsed ? DisplayStyle.None : DisplayStyle.Flex;
             _root.EnableInClassList(CollapsedClass, _collapsed);
             if (_toggleButton != null)
                 _toggleButton.text = _collapsed ? "\u25BC" : "\u25B2";
-            if (!_collapsed)
-            {
-                _stickToBottom = true;
-                ScrollToBottomLater();
-            }
+            ApplyTab();
         }
     }
 }

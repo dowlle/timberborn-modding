@@ -140,6 +140,38 @@ public static class MilestoneCodecTests
         Check(restored[1].GoodId == "Plank" && restored[1].LocationId == 9710003, "round trip planks");
         Check(restored[2].GoodId == "Gear", "null GoodId resolved on reload");
 
+        // Saves without Requires leave it unknown.
+        Check(restored[0].Requires == null, "missing Requires is unknown");
+
+        // Requirements: all groups, any alternative, every blueprint.
+        var requires = new List<List<List<string>>>
+        {
+            new List<List<string>> { new List<string> { "Gear Workshop", "Forester" } },
+            new List<List<string>> { new List<string> { "Levee" }, new List<string> { "Floodgate", "Tapper's Shack" } },
+        };
+        var received = new HashSet<string> { "Blueprint: Gear Workshop", "Blueprint: Forester" };
+        Check(MilestoneLogic.IsInLogic(requires, received) == false, "second group unmet");
+        received.Add("Blueprint: Floodgate");
+        Check(MilestoneLogic.IsInLogic(requires, received) == false, "alternative needs every blueprint");
+        received.Add("Blueprint: Tapper's Shack");
+        Check(MilestoneLogic.IsInLogic(requires, received) == true, "every group met by some alternative");
+        Check(MilestoneLogic.IsInLogic(new List<List<List<string>>>(), new HashSet<string>()) == true,
+            "empty requirement is in logic");
+        Check(MilestoneLogic.IsInLogic(null, received) == null, "unknown requirement");
+
+        // Requires round-trips through the save format, empty and unknown included.
+        source[0].Requires = new List<List<List<string>>>();
+        source[1].Requires = requires;
+        var rawRequires = MilestoneCodec.Serialize(source);
+        Check(rawRequires.Contains(",Plank,Gear Workshop+Forester&Levee|Floodgate+Tapper's Shack"),
+            "Requires written as sixth field: " + rawRequires);
+        var reloaded = MilestoneCodec.Deserialize(rawRequires);
+        Check(reloaded[0].Requires != null && reloaded[0].Requires.Count == 0, "empty Requires round trip");
+        Check(reloaded[2].Requires == null, "unknown Requires round trip");
+        Check(MilestoneLogic.EncodeRequires(reloaded[1].Requires) == MilestoneLogic.EncodeRequires(requires),
+            "Requires round trip");
+        Check(MilestoneLogic.IsInLogic(reloaded[1].Requires, received) == true, "reloaded Requires evaluates");
+
         Console.WriteLine("MilestoneCodecTests passed");
         return 0;
     }

@@ -14,6 +14,47 @@ namespace ArchipelagoIntegration
         public string Type;        // "population", "wellbeing", "survival", "wonder", "resource"
         public int    Threshold;   // numeric threshold (10, 5, 1, etc.)
         public string GoodId;      // game GoodId string for resource milestones (e.g. "Log", "MetalBlock")
+
+        // The milestone's logic from slot_data "requires": every group must be met,
+        // a group by any one alternative, an alternative by every blueprint in it.
+        // Null when unknown (APWorld before 0.1.1).
+        public List<List<List<string>>> Requires;
+    }
+
+    /// <summary>
+    /// Evaluates a milestone's slot_data requirement against the received items.
+    /// No game or Unity dependencies so it can be tested standalone.
+    /// </summary>
+    public static class MilestoneLogic
+    {
+        /// <summary>True or false when the requirement is known, null otherwise.</summary>
+        public static bool? IsInLogic(List<List<List<string>>> requires, ICollection<string> receivedItems)
+        {
+            if (requires == null) return null;
+            return requires.All(group => group.Any(alternative =>
+                alternative.All(building => receivedItems.Contains($"Blueprint: {building}"))));
+        }
+
+        // Save format for Requires: groups joined by "&", alternatives by "|",
+        // blueprints by "+". "*" is an empty requirement, "" an unknown one.
+        public static string EncodeRequires(List<List<List<string>>> requires)
+        {
+            if (requires == null) return "";
+            if (requires.Count == 0) return "*";
+            return string.Join("&", requires.Select(group =>
+                string.Join("|", group.Select(alternative => string.Join("+", alternative)))));
+        }
+
+        public static List<List<List<string>>> DecodeRequires(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return null;
+            if (raw == "*") return new List<List<List<string>>>();
+            return raw.Split('&')
+                .Select(group => group.Split('|')
+                    .Select(alternative => alternative.Split('+').ToList())
+                    .ToList())
+                .ToList();
+        }
     }
 
     /// <summary>
@@ -79,14 +120,16 @@ namespace ArchipelagoIntegration
 
         // -----------------------------------------------------------------
         // Compact save format
-        // Format per milestone: "Name,LocationId,Type,Threshold,GoodId"
-        // Milestones separated by ";". Older saves omit GoodId (4 fields).
+        // Format per milestone: "Name,LocationId,Type,Threshold,GoodId,Requires"
+        // Milestones separated by ";". Older saves omit GoodId (4 fields) or
+        // Requires (5 fields).
         // -----------------------------------------------------------------
 
         public static string Serialize(List<MilestoneDefinition> milestones)
         {
             return string.Join(";", milestones.Select(m =>
-                $"{m.Name},{m.LocationId},{m.Type},{m.Threshold},{m.GoodId ?? ""}"));
+                $"{m.Name},{m.LocationId},{m.Type},{m.Threshold},{m.GoodId ?? ""}," +
+                MilestoneLogic.EncodeRequires(m.Requires)));
         }
 
         public static List<MilestoneDefinition> Deserialize(string raw)
@@ -104,6 +147,7 @@ namespace ArchipelagoIntegration
                     Type = parts[2],
                     Threshold = int.Parse(parts[3]),
                     GoodId = ResolveGoodId(name, parts.Length > 4 ? parts[4] : ""),
+                    Requires = MilestoneLogic.DecodeRequires(parts.Length > 5 ? parts[5] : ""),
                 });
             }
             return result;

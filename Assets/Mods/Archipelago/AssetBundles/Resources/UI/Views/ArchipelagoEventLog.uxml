@@ -2,12 +2,16 @@
     <ui:VisualElement name="ApLogWrapper" class="ap-log__wrapper">
         <Style src="/Assets/Mods/Archipelago/AssetBundles/Resources/UI/Styles/ArchipelagoEventLogStyle.uss" />
         <ui:VisualElement name="LogHeader" class="ap-log__header">
-            <ui:Label text="AP Log" class="ap-log__title" />
+            <ui:VisualElement class="ap-log__tabs">
+                <ui:Button name="LogTab" text="Log" class="ap-log__button ap-log__tab ap-log__tab--active" />
+                <ui:Button name="MilestonesTab" text="Milestones" class="ap-log__button ap-log__tab" />
+            </ui:VisualElement>
             <ui:VisualElement class="ap-log__header-buttons">
                 <ui:Button name="LogFilter" text="Show: All" class="ap-log__button ap-log__filter" />
                 <ui:Button name="LogToggle" text="&#x25B2;" class="ap-log__button ap-log__toggle" />
             </ui:VisualElement>
         </ui:VisualElement>
         <ui:ScrollView name="LogScrollView" class="ap-log__scroll" />
+        <ui:ScrollView name="MilestoneScrollView" class="ap-log__scroll" />
     </ui:VisualElement>
 </ui:UXML>
