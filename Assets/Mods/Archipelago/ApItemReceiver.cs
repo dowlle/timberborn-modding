@@ -188,6 +188,15 @@ namespace ArchipelagoIntegration
                     return;
                 }
 
+                // Once the goal is sent, traps no longer land: a won colony should not
+                // die from the items the server collects or releases afterwards.
+                if (_saveData.GoalAchieved && ItemReplayTracker.SkipsAfterGoal(item.ItemName))
+                {
+                    Debug.Log($"[Archipelago] Ignoring {item.ItemName} after goal (index {item.ItemIndex})");
+                    ArchipelagoManager.PostReceivedItem(item, item.ItemName, " (ignored, goal complete)");
+                    return;
+                }
+
                 // Route non-blueprint items (filler, traps, boosts) to effect handler
                 if (ApEffectHandler.Instance != null)
                 {
