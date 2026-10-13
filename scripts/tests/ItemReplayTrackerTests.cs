@@ -96,6 +96,12 @@ public static class ItemReplayTrackerTests
         Check(ItemReplayTracker.SkipsOnReplay("Trap: Hazardous Weather"), "traps are not replayed");
         Check(!ItemReplayTracker.SkipsOnReplay(null), "null name is not a trap");
 
+        Check(ItemReplayTracker.SkipsAfterGoal("Trap: Hungry Beavers"), "traps are ignored after the goal");
+        Check(!ItemReplayTracker.SkipsAfterGoal("Package: Gears"), "packages still arrive after the goal");
+        Check(!ItemReplayTracker.SkipsAfterGoal("Blueprint: Levee"), "blueprints still arrive after the goal");
+        Check(!ItemReplayTracker.SkipsAfterGoal("Skip"), "skips still arrive after the goal");
+        Check(!ItemReplayTracker.SkipsAfterGoal(null), "null name is not ignored");
+
         Console.WriteLine("ItemReplayTrackerTests passed");
         return 0;
     }

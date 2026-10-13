@@ -51,6 +51,15 @@ namespace ArchipelagoIntegration
             return itemName == "Skip" || (itemName != null && itemName.StartsWith("Trap: "));
         }
 
+        /// <summary>
+        /// True for items ignored once this slot's goal is sent: traps. The colony has
+        /// won, and the server's automatic collect sends every remaining item at once.
+        /// </summary>
+        public static bool SkipsAfterGoal(string itemName)
+        {
+            return itemName != null && itemName.StartsWith("Trap: ");
+        }
+
         /// <summary>Call before login, on the main thread.</summary>
         public void BeginSession(bool replayHistory)
         {
