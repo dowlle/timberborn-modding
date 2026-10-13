@@ -100,6 +100,46 @@ namespace ArchipelagoIntegration
                       $"baseline droughts={_saveData.BaselineDroughtCount} badtides={_saveData.BaselineBadtideCount}");
         }
 
+        /// <summary>Milestone definitions in slot_data order, for the milestones tab.</summary>
+        public IReadOnlyList<MilestoneDefinition> Milestones => _milestones;
+
+        public bool IsChecked(long locationId) => _checkedMilestoneIds.Contains(locationId);
+
+        /// <summary>
+        /// Current progress towards an open milestone, such as "420 / 1000", or ""
+        /// when there is no count to show. Reads the game services without the
+        /// side effects of the checks.
+        /// </summary>
+        public string ProgressText(MilestoneDefinition m)
+        {
+            try
+            {
+                switch (m.Type)
+                {
+                    case "population":
+                        if (m.Name.Contains("First Beaver")) return "";
+                        return $"{_populationService.GlobalPopulationData.NumberOfBeavers} / {m.Threshold}";
+                    case "wellbeing":
+                        return $"{_wellbeingService.AverageGlobalWellbeing} / {m.Threshold}";
+                    case "survival":
+                        int survived = m.Name.Contains("Drought") ? _survival.SurvivedDroughts
+                                     : m.Name.Contains("Badtide") ? _survival.SurvivedBadtides
+                                     : HazardSurvival.NotTracking;
+                        return survived < 0 ? "" : $"{survived} / {m.Threshold}";
+                    case "resource":
+                        if (string.IsNullOrEmpty(m.GoodId)) return "";
+                        var count = _resourceCountingService.GetGlobalResourceCount(m.GoodId);
+                        return $"{count.AllStock} / {m.Threshold}";
+                    default:
+                        return "";
+                }
+            }
+            catch (Exception)
+            {
+                return "";
+            }
+        }
+
         /// <summary>
         /// Called each frame by ArchipelagoTicker.  Evaluates all unchecked milestones.
         /// </summary>
@@ -254,6 +294,7 @@ namespace ArchipelagoIntegration
                     Type = item["type"]?.ToString() ?? "unknown",
                     Threshold = item["threshold"]?.ToObject<int>() ?? 0,
                     GoodId = MilestoneCodec.ResolveGoodId(name, item["good_id"]?.ToString()),
+                    Requires = item["requires"]?.ToObject<List<List<List<string>>>>(),
                 });
             }
 

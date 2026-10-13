@@ -57,6 +57,28 @@
     color: rgb(220, 200, 160);
 }
 
+/* Tabs replace the title: Log and Milestones. */
+.ap-log__tabs {
+    flex-direction: row;
+    flex-grow: 1;
+    flex-shrink: 1;
+    align-items: center;
+    margin: 0;
+    padding: 0;
+}
+
+.ap-log__tab {
+    margin-right: 4px;
+    font-size: 12px;
+    -unity-font-style: bold;
+}
+
+.ap-log__tab--active {
+    background-color: rgb(95, 70, 40);
+    border-color: rgb(190, 150, 90);
+    color: rgb(240, 220, 170);
+}
+
 .ap-log__header-buttons {
     flex-direction: row;
     flex-shrink: 0;
@@ -127,4 +149,53 @@
     padding: 2px 0;
     border-bottom-width: 1px;
     border-bottom-color: rgba(80, 70, 50, 0.2);
+}
+
+/* ============================================================
+   Milestones tab
+   ============================================================ */
+.ap-log__milestone-legend {
+    font-size: 11px;
+    color: rgb(170, 160, 135);
+    margin-bottom: 4px;
+}
+
+.ap-log__milestone-group {
+    font-size: 12px;
+    -unity-font-style: bold;
+    color: rgb(220, 200, 160);
+    margin-top: 6px;
+    margin-bottom: 2px;
+    padding-bottom: 2px;
+    border-bottom-width: 1px;
+    border-bottom-color: rgba(120, 100, 70, 0.5);
+}
+
+.ap-log__milestone {
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    padding: 1px 0;
+}
+
+.ap-log__milestone-name {
+    flex-grow: 1;
+    flex-shrink: 1;
+    font-size: 12px;
+    color: rgb(215, 205, 175);
+    white-space: normal;
+    margin: 0;
+    padding: 0;
+}
+
+.ap-log__milestone-progress {
+    flex-shrink: 0;
+    font-size: 11px;
+    color: rgb(170, 160, 135);
+    margin: 0 0 0 6px;
+    padding: 0;
+}
+
+.ap-log__milestone--dim .ap-log__milestone-name {
+    color: rgb(140, 130, 110);
 }
