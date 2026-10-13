@@ -36,6 +36,7 @@ namespace ArchipelagoIntegration
         private readonly WonderCompletionCountdownStarter _wonderCountdown;
         private readonly ResourceCountingService _resourceCountingService;
         private readonly ArchipelagoSaveData _saveData;
+        private readonly ApGoalCelebration _celebration;
 
         private List<GoalDefinition> _goals = new();
         private HashSet<string> _completedGoals = new();
@@ -53,7 +54,8 @@ namespace ArchipelagoIntegration
             HazardSurvivalTracker survival,
             WonderCompletionCountdownStarter wonderCountdown,
             ResourceCountingService resourceCountingService,
-            ArchipelagoSaveData saveData)
+            ArchipelagoSaveData saveData,
+            ApGoalCelebration celebration)
         {
             _populationService = populationService;
             _wellbeingService = wellbeingService;
@@ -61,6 +63,7 @@ namespace ArchipelagoIntegration
             _wonderCountdown = wonderCountdown;
             _resourceCountingService = resourceCountingService;
             _saveData = saveData;
+            _celebration = celebration;
         }
 
         public void Load()
@@ -153,6 +156,7 @@ namespace ArchipelagoIntegration
                 ArchipelagoManager.SendGoalCompleted();
                 ArchipelagoManager.PostLogMessage("All victory conditions met — game complete!");
                 Debug.Log("[Archipelago] Overall goal achieved!");
+                _celebration.Celebrate();
             }
         }
 

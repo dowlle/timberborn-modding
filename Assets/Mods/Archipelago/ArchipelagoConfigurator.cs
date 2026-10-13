@@ -28,6 +28,7 @@ namespace ArchipelagoIntegration
             Bind<ApMilestoneTracker>().AsSingleton();
 
             // Goal tracking (modular victory conditions)
+            Bind<ApGoalCelebration>().AsSingleton();
             Bind<ApGoalTracker>().AsSingleton();
 
             // Effect handling (filler, traps, boosts)
