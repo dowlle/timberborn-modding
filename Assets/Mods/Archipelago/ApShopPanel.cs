@@ -580,7 +580,9 @@ namespace ArchipelagoIntegration
             if (!string.IsNullOrEmpty(launch.Host)) _hostField.value = launch.Host;
             if (launch.Port > 0) _portField.value = launch.Port.ToString();
             if (!string.IsNullOrEmpty(launch.Slot)) _slotField.value = launch.Slot;
-            if (launch.Password != null) _passwordField.value = launch.Password;
+            // The launcher never passes a password. Clear the field so a value left from
+            // an earlier session or autofill cannot be sent to the launched room.
+            _passwordField.value = string.Empty;
             Debug.Log($"[Archipelago] Connect fields prefilled from launch arguments (host={launch.Host}, port={launch.Port}, slot={launch.Slot}).");
 
             bool boundToOther = !string.IsNullOrEmpty(_saveData.SavedSlot)
@@ -590,7 +592,7 @@ namespace ArchipelagoIntegration
             {
                 _connectionStatusLabel.text = boundToOther
                     ? $"Launch slot '{launch.Slot}' differs from this save's slot '{_saveData.SavedSlot}'. Load a matching save or start a new colony."
-                    : "Connection details filled in from the launcher. Press Connect.";
+                    : "Connection details filled in from the launcher. Type the room password if it has one, then press Connect.";
             }
         }
 
@@ -617,7 +619,9 @@ namespace ArchipelagoIntegration
             PlayerPrefs.Save();
 
             _connectionStatusLabel.text = "Connecting...";
+            // Returns at once; the result arrives through OnConnectionChanged.
             ArchipelagoManager.Connect(host, port, slot, password);
+            UpdateConnectionButtons();
         }
 
         private void OnDisconnectClicked()
@@ -628,8 +632,10 @@ namespace ArchipelagoIntegration
         private void UpdateConnectionButtons()
         {
             var connected = ArchipelagoManager.IsConnected;
-            _connectButton?.SetEnabled(!connected);
-            _disconnectButton?.SetEnabled(connected);
+            var connecting = ArchipelagoManager.IsConnecting;
+            _connectButton?.SetEnabled(!connected && !connecting);
+            // Disconnect also cancels a connect that is still waiting for the server.
+            _disconnectButton?.SetEnabled(connected || connecting);
         }
 
         // =================================================================

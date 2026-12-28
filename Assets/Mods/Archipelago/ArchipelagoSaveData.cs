@@ -210,6 +210,7 @@ namespace ArchipelagoIntegration
         {
             // Always subscribe to connection events — even on fresh saves with no AP data
             ArchipelagoManager.OnConnectionChanged += OnConnectionChanged;
+            ArchipelagoManager.OnGoalStatus += OnGoalStatus;
 
             // Reset the per-process connection block flag on every save load.
             // ConnectionBlocked is a static on ArchipelagoManager; a faction mismatch
@@ -279,6 +280,8 @@ namespace ArchipelagoIntegration
                 _savedSlot = loader.Get(SlotKey);
             if (loader.Has(SeedKey))
                 _savedSeed = loader.Get(SeedKey);
+            ArchipelagoManager.ExpectedSlot = _savedSlot;
+            ArchipelagoManager.ExpectedSeed = _savedSeed;
 
             // A save that never connected (or was healed above) replays the slot's
             // history on its first connect. A save bound to a slot applies everything
@@ -433,6 +436,7 @@ namespace ArchipelagoIntegration
         public void Unload()
         {
             ArchipelagoManager.OnConnectionChanged -= OnConnectionChanged;
+            ArchipelagoManager.OnGoalStatus -= OnGoalStatus;
             ArchipelagoManager.DisconnectWithReason("Save unloaded");
             ArchipelagoManager.ResetSessionState();
         }
@@ -460,6 +464,8 @@ namespace ArchipelagoIntegration
                 _savedSeed = ArchipelagoManager.CurrentSeed;
                 Debug.Log($"[Archipelago] Bound save to AP slot: {_savedHost}:{_savedPort} / {_savedSlot} / seed {_savedSeed}");
             }
+            ArchipelagoManager.ExpectedSlot = _savedSlot;
+            ArchipelagoManager.ExpectedSeed = _savedSeed;
 
             Debug.Log($"[Archipelago] SaveData.OnConnectionChanged — ShopLayout null={ShopLayout == null}, count={ShopLayout?.Count ?? -1}");
 
@@ -538,16 +544,25 @@ namespace ArchipelagoIntegration
             // Restore checked state from server (critical for fresh-save reconnects)
             RestoreCheckedStateFromServer();
 
+            // Re-send paid checks and milestones the server never confirmed (a send lost in an
+            // outage, or the game closed first). Only for the slot and seed this save is bound to.
+            ReconcileLocalChecksToServer();
+
             // Hint scouted paths that advanced while disconnected
             HintScoutedNextSlots();
 
-            // Restore goal completion status from server
-            if (!GoalAchieved && ArchipelagoManager.IsGoalCompleted())
+        }
+
+        /// <summary>The server's answer on whether this slot already reached its goal (once per connect).</summary>
+        private void OnGoalStatus(bool completedOnServer)
+        {
+            if (_connectionBlocked) return;
+            if (completedOnServer && !GoalAchieved)
             {
                 GoalAchieved = true;
                 Debug.Log("[Archipelago] Goal already completed on server — restored");
             }
-            else if (GoalAchieved && !ArchipelagoManager.IsGoalCompleted())
+            else if (GoalAchieved && !completedOnServer)
             {
                 // The goal was reached, but the send failed and the game closed before
                 // the in-memory retry ran. Send it again now.
@@ -609,6 +624,39 @@ namespace ArchipelagoIntegration
             {
                 Debug.Log($"[Archipelago] Restored from server: {restoredShop} checked locations, {restoredMilestones} milestones");
             }
+        }
+
+        /// <summary>
+        /// Queues a location check for every shop slot and milestone this save recorded as
+        /// done but the server does not list as checked. Runs only when the connected room has
+        /// the same slot and seed the save is bound to; legacy saves without a seed are skipped.
+        /// The sends are non-blocking and idempotent on the server.
+        /// </summary>
+        private void ReconcileLocalChecksToServer()
+        {
+            if (!ApCheckReconciler.IsValidated(_savedSlot, _savedSeed,
+                    ArchipelagoManager.CurrentSlot, ArchipelagoManager.CurrentSeed))
+            {
+                Debug.Log("[Archipelago] Check reconcile skipped: save is not bound to this slot and seed.");
+                return;
+            }
+
+            var local = new List<long>();
+            foreach (var text in CheckedLocations)
+                if (long.TryParse(text, out var id)) local.Add(id);
+            local.AddRange(CheckedMilestoneIds);
+
+            var known = new List<long>();
+            if (ShopLayout != null) known.AddRange(ShopLayout.Select(s => s.LocationId));
+            if (Milestones != null) known.AddRange(Milestones.Select(m => m.LocationId));
+
+            var serverChecked = new HashSet<long>(ArchipelagoManager.GetAllCheckedLocations());
+            var missing = ApCheckReconciler.MissingOnServer(local, known, serverChecked);
+            if (missing.Length == 0) return;
+
+            foreach (var id in missing)
+                ArchipelagoManager.SendLocationCheck(id);
+            Debug.Log($"[Archipelago] Re-sending {missing.Length} check(s) the server did not have: {string.Join(", ", missing)}");
         }
 
         /// <summary>

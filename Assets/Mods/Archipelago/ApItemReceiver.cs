@@ -188,6 +188,15 @@ namespace ArchipelagoIntegration
                     return;
                 }
 
+                // The 30x speed unlock is a save-persisted flag (ReceivedItems, added above).
+                // ApSpeedButton reads it on the main thread; idempotent, so safe to replay.
+                if (ApSpeedUnlock.IsSpeedUnlockItem(item.ItemName))
+                {
+                    Debug.Log($"[Archipelago] 30x speed unlocked (from {item.SenderName})");
+                    ArchipelagoManager.PostReceivedItem(item, item.ItemName);
+                    return;
+                }
+
                 // Once the goal is sent, traps no longer land: a won colony should not
                 // die from the items the server collects or releases afterwards.
                 if (_saveData.GoalAchieved && ItemReplayTracker.SkipsAfterGoal(item.ItemName))

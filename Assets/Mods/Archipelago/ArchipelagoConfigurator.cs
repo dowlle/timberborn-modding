@@ -31,6 +31,9 @@ namespace ArchipelagoIntegration
             Bind<ApGoalCelebration>().AsSingleton();
             Bind<ApGoalTracker>().AsSingleton();
 
+            // 30x speed button, unlocked by the "Unlock: 30x Speed" item
+            Bind<ApSpeedButton>().AsSingleton();
+
             // Effect handling (filler, traps, boosts)
             Bind<ApEffectHandler>().AsSingleton();
 

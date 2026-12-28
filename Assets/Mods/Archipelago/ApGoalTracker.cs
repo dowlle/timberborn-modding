@@ -40,7 +40,6 @@ namespace ArchipelagoIntegration
 
         private List<GoalDefinition> _goals = new();
         private HashSet<string> _completedGoals = new();
-        private bool _goalAchieved;
 
         // 0 = any, 1 = all
         private int _goalRequirement;
@@ -88,10 +87,9 @@ namespace ArchipelagoIntegration
             _goalRequirement = _saveData.GoalRequirement;
             _populationMode = _saveData.PopulationMode;
             _completedGoals = new HashSet<string>(_saveData.CompletedGoals);
-            _goalAchieved = _saveData.GoalAchieved;
             Debug.Log($"[Archipelago] GoalTracker loaded {_goals.Count} goals " +
                       $"(requirement={(_goalRequirement == 1 ? "all" : "any")}, " +
-                      $"completed={_completedGoals.Count}, achieved={_goalAchieved})");
+                      $"completed={_completedGoals.Count}, achieved={_saveData.GoalAchieved})");
         }
 
         /// <summary>
@@ -99,7 +97,9 @@ namespace ArchipelagoIntegration
         /// </summary>
         public void CheckGoals()
         {
-            if (!ArchipelagoManager.IsConnected || _goals.Count == 0 || _goalAchieved)
+            // GoalAchieved can also come from the server (the slot won in another colony).
+            if (!ArchipelagoManager.IsConnected || !ArchipelagoManager.GoalStatusKnown
+                || _goals.Count == 0 || _saveData.GoalAchieved)
                 return;
 
             bool anyNewCompletion = false;
@@ -151,7 +151,6 @@ namespace ArchipelagoIntegration
 
             if (isComplete)
             {
-                _goalAchieved = true;
                 _saveData.GoalAchieved = true;
                 ArchipelagoManager.SendGoalCompleted();
                 ArchipelagoManager.PostLogMessage("All victory conditions met — game complete!");

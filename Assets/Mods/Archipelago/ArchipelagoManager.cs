@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Archipelago.MultiClient.Net;
 using Archipelago.MultiClient.Net.Enums;
 using Archipelago.MultiClient.Net.Helpers;
@@ -99,27 +102,77 @@ namespace ArchipelagoIntegration
 
         // ------------------------------------------------------------------ internals
         private static ArchipelagoSession _session;
-        private static readonly ConcurrentQueue<ApItem> _pendingItems = new();
-        private static readonly ConcurrentQueue<ApLogEntry> _pendingMessages = new();
+        private static int _sessionId;              // bumped on every connect and disconnect
+        private static volatile bool _connecting;
+        private static SessionHooks _hooks;
+        private static long _loginDeadline;
+        private static string _pendingSlot;
+        private static string _pendingSeed;
 
-        // Retry queue for failed location checks — drained each frame alongside items
-        private static readonly Queue<long> _pendingLocationChecks = new();
-        private static bool _goalPending;
+        private static readonly ConcurrentQueue<(int Id, ApItem Item)> _pendingItems = new();
+        private static readonly ConcurrentQueue<ApLogEntry> _pendingMessages = new();
+        private static readonly ConcurrentQueue<ConnectResult> _connectResults = new();
+        private static readonly ConcurrentQueue<(int Id, string Reason)> _socketClosed = new();
+        private static readonly ConcurrentQueue<(ApSendTicket Ticket, bool Success)> _sendResults = new();
+        private static readonly ConcurrentQueue<(int Id, string Name, long LocationId)> _resolvedNames = new();
+
+        // Unsent location checks and goal, with timeouts and stale-session isolation.
+        // Main thread only; network threads report through the queues above.
+        private static readonly ApSendTracker _sends = new();
+        private static readonly HashSet<string> _resolvingNames = new();
+
+        // Notices a network that went silent without closing the socket.
+        private static readonly ApLinkWatch _link = new();
+
+        private sealed class ConnectResult
+        {
+            public int Id;
+            public ArchipelagoSession Session;
+            public LoginResult Result;
+            public string Host;
+            public int Port;
+            public string Slot;
+        }
+
+        /// <summary>Handlers of one session, kept so the same delegates can be removed again.</summary>
+        private sealed class SessionHooks
+        {
+            public ReceivedItemsHelper.ItemReceivedHandler Items;
+            public ArchipelagoSocketHelperDelagates.SocketClosedHandler Closed;
+            public MessageLogHelper.MessageReceivedHandler Message;
+            public ArchipelagoSocketHelperDelagates.PacketReceivedHandler Packet;
+        }
+
+        private static int SessionId => Volatile.Read(ref _sessionId);
+
+        private static long NowMs() => (long)(Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency);
+
+        /// <summary>True while a connect attempt is waiting for the server (the game keeps running).</summary>
+        public static bool IsConnecting => _connecting;
+
+        /// <summary>
+        /// Slot and seed this save is bound to, set by ArchipelagoSaveData. Queued checks and the
+        /// goal are only sent to a room with the same slot and seed (an unbound save matches any).
+        /// </summary>
+        public static string ExpectedSlot { get; set; }
+        public static string ExpectedSeed { get; set; }
 
         // ------------------------------------------------------------------ connect / disconnect
 
         /// <summary>
-        /// Attempt to connect and login. Returns the LoginResult so callers can inspect
-        /// failure reasons and display them in the UI.
+        /// Starts connecting and logging in. Never blocks the caller: the handshake runs on a
+        /// worker thread and the result is applied from the next frame tick, which fires
+        /// OnConnectionChanged on the main thread (connected, or the failure reason).
+        /// Returns false when the connect was not started (blocked).
         /// </summary>
-        public static LoginResult Connect(string host, int port, string slotName,
-                                          string password = "")
+        public static bool Connect(string host, int port, string slotName,
+                                   string password = "")
         {
             if (ConnectionBlocked)
             {
                 Debug.LogWarning("[Archipelago] Connection blocked — cannot reconnect.");
                 OnConnectionChanged?.Invoke(false, "Connection blocked. Start a new game with the correct faction.");
-                return null;
+                return false;
             }
 
             Disconnect();
@@ -128,30 +181,76 @@ namespace ArchipelagoIntegration
             var endpoint = ApHostAddress.ForConnect(host);
             if (endpoint != host)
                 Debug.Log($"[Archipelago] Connecting to '{endpoint}' for host '{host}'.");
-            _session = ArchipelagoSessionFactory.CreateSession(endpoint, port);
-            _session.Items.ItemReceived  += OnNetworkItemReceived;
-            _session.Socket.SocketClosed += OnSocketClosed;
-            _session.MessageLog.OnMessageReceived += OnServerMessageReceived;
-            // Subscribed after CreateSession, so it runs after ReceivedItemsHelper has
-            // handled the same packet. The history batch is handled on the socket thread
-            // while TryConnectAndLogin returns, so the flag must be set before login.
-            _session.Socket.PacketReceived += OnSocketPacketReceived;
+
+            var session = ArchipelagoSessionFactory.CreateSession(endpoint, port);
+            int id = Interlocked.Increment(ref _sessionId);
+            var hooks = new SessionHooks
+            {
+                Items = helper => OnNetworkItemReceived(id, helper),
+                Closed = reason => OnSocketClosed(id, reason),
+                Message = message => OnServerMessageReceived(id, message),
+                // Subscribed after CreateSession, so it runs after ReceivedItemsHelper has
+                // handled the same packet. The history batch is handled on the socket thread
+                // while login runs, so the flag must be set before login.
+                Packet = packet => OnSocketPacketReceived(id, packet),
+            };
+            session.Items.ItemReceived += hooks.Items;
+            session.Socket.SocketClosed += hooks.Closed;
+            session.MessageLog.OnMessageReceived += hooks.Message;
+            session.Socket.PacketReceived += hooks.Packet;
             _replayTracker.BeginSession(ReplayHistoryOnNextConnect);
 
-            var loginResult = _session.TryConnectAndLogin(
-                "Timberborn",
-                slotName,
-                ItemsHandlingFlags.AllItems,
-                password: string.IsNullOrWhiteSpace(password) ? null : password
-            );
+            _session = session;
+            _hooks = hooks;
+            _connecting = true;
+            _loginDeadline = NowMs() + 15000;
+            var pw = string.IsNullOrWhiteSpace(password) ? null : password;
 
-            if (loginResult.Successful)
+            Task.Run(() =>
             {
-                var success  = (LoginSuccessful)loginResult;
+                LoginResult result;
+                try
+                {
+                    result = session.TryConnectAndLogin("Timberborn", slotName, ItemsHandlingFlags.AllItems, password: pw);
+                }
+                catch (Exception ex)
+                {
+                    result = new LoginFailure(ex.Message);
+                }
+                _connectResults.Enqueue(new ConnectResult
+                {
+                    Id = id, Session = session, Result = result, Host = host, Port = port, Slot = slotName,
+                });
+            });
+            return true;
+        }
+
+        /// <summary>Applies a finished login on the main thread. Stale attempts are closed and dropped.</summary>
+        private static void FinishConnect(ConnectResult r)
+        {
+            if (r.Id != SessionId || r.Session != _session)
+            {
+                // Superseded by a newer connect or a disconnect while the handshake ran.
+                if (r.Result != null && r.Result.Successful) CloseQuietly(r.Session);
+                return;
+            }
+
+            _connecting = false;
+            if (r.Result.Successful)
+            {
+                // Reject before raising a connected event or dispatching items. A different
+                // room must never restore its checks into this save or receive its retries.
+                if (!ApCheckReconciler.IdentityMatches(ExpectedSlot, ExpectedSeed,
+                        r.Slot, r.Session.RoomState.Seed))
+                {
+                    DisconnectWithReason("This save belongs to a different slot or seed. Load the matching colony.");
+                    return;
+                }
+                var success  = (LoginSuccessful)r.Result;
                 IsConnected  = true;
-                CurrentSlot  = slotName;
-                CurrentHost  = host;
-                CurrentPort  = port;
+                CurrentSlot  = r.Slot;
+                CurrentHost  = r.Host;
+                CurrentPort  = r.Port;
                 CurrentSeed  = _session.RoomState.Seed;
                 SlotData     = success.SlotData;
 
@@ -160,23 +259,31 @@ namespace ArchipelagoIntegration
                 bool replaysHistory = _replayTracker.ReplaysHistory;
                 ReplayHistoryOnNextConnect = false;
 
-                Debug.Log($"[Archipelago] Connected to {host}:{port} as '{slotName}'. Seed: {CurrentSeed}, ProcessedItemIndex: {ProcessedItemIndex}, ReplayHistory: {replaysHistory}");
+                if (_sends.HasOutstandingWork &&
+                    !ApCheckReconciler.IsValidated(_pendingSlot, _pendingSeed, CurrentSlot, CurrentSeed))
+                    _sends.Clear();
+                _link.Begin(NowMs());
+                _sends.BeginSession();
+                _sends.RemoveConfirmed(GetAllCheckedLocations());
+
+                Debug.Log($"[Archipelago] Connected to {r.Host}:{r.Port} as '{r.Slot}'. Seed: {CurrentSeed}, ProcessedItemIndex: {ProcessedItemIndex}, ReplayHistory: {replaysHistory}");
                 Debug.Log($"[Archipelago] SlotData keys: {string.Join(", ", SlotData.Keys)}");
-                _pendingMessages.Enqueue(ApLogEntry.Plain($"Connected to {host}:{port} as '{slotName}'"));
-                OnConnectionChanged?.Invoke(true, $"Connected as {slotName}");
+                _pendingMessages.Enqueue(ApLogEntry.Plain($"Connected to {r.Host}:{r.Port} as '{r.Slot}'"));
+                RequestGoalStatus();
+                OnConnectionChanged?.Invoke(true, $"Connected as {r.Slot}");
             }
             else
             {
-                var failure = (LoginFailure)loginResult;
-                var reasons = string.Join(", ", failure.Errors);
+                var failure = (LoginFailure)r.Result;
+                var reasons = string.Join(", ", failure.Errors ?? Array.Empty<string>());
                 Debug.LogWarning($"[Archipelago] Connection failed: {reasons}");
-                OnConnectionChanged?.Invoke(false, $"Failed: {reasons}");
                 _replayTracker.EndSession();
-                _session.Socket.PacketReceived -= OnSocketPacketReceived;
+                DetachHooks(_session);
+                CloseQuietly(_session);
                 _session = null;
+                _hooks = null;
+                OnConnectionChanged?.Invoke(false, $"Failed: {reasons}");
             }
-
-            return loginResult;
         }
 
         public static void Disconnect()
@@ -189,16 +296,21 @@ namespace ArchipelagoIntegration
         {
             if (_session == null) return;
 
-            _session.Items.ItemReceived  -= OnNetworkItemReceived;
-            _session.Socket.SocketClosed -= OnSocketClosed;
-            _session.MessageLog.OnMessageReceived -= OnServerMessageReceived;
-            _session.Socket.PacketReceived -= OnSocketPacketReceived;
-
-            try { _session.Socket.DisconnectAsync().Wait(1000); }
-            catch { /* best-effort */ }
+            var dying = _session;
+            if (IsConnected)
+            {
+                _pendingSlot = CurrentSlot;
+                _pendingSeed = CurrentSeed;
+            }
+            Interlocked.Increment(ref _sessionId);   // late callbacks of the old session are now stale
+            DetachHooks(dying);
+            CloseQuietly(dying);                     // never waits for the server
 
             _session     = null;
+            _hooks       = null;
+            _connecting  = false;
             IsConnected  = false;
+            GoalStatusKnown = false;
             CurrentSlot  = null;
             CurrentSeed  = null;
             SlotData     = null;
@@ -210,12 +322,39 @@ namespace ArchipelagoIntegration
             // ItemsHandlingFlags.AllItems resync.
             while (_pendingItems.TryDequeue(out _)) { }
             while (_pendingMessages.TryDequeue(out _)) { }
-            _pendingLocationChecks.Clear();
-            _goalPending = false;
+            while (_socketClosed.TryDequeue(out _)) { }
+            while (_sendResults.TryDequeue(out _)) { }
+
+            // Unconfirmed location checks and the goal stay queued for the next session
+            // (EndSession also makes any late completion of this session stale).
+            _sends.EndSession();
 
             Debug.Log($"[Archipelago] {reason}");
             _pendingMessages.Enqueue(ApLogEntry.Plain(reason));
             OnConnectionChanged?.Invoke(false, reason);
+        }
+
+        private static void DetachHooks(ArchipelagoSession session)
+        {
+            var hooks = _hooks;
+            if (session == null || hooks == null) return;
+            session.Items.ItemReceived  -= hooks.Items;
+            session.Socket.SocketClosed -= hooks.Closed;
+            session.MessageLog.OnMessageReceived -= hooks.Message;
+            session.Socket.PacketReceived -= hooks.Packet;
+        }
+
+        /// <summary>Starts closing the socket without waiting; any failure is only observed.</summary>
+        private static void CloseQuietly(ArchipelagoSession session)
+        {
+            if (session == null) return;
+            try
+            {
+                session.Socket.DisconnectAsync().ContinueWith(
+                    t => { var ignored = t.Exception; },
+                    TaskContinuationOptions.OnlyOnFaulted);
+            }
+            catch { /* best-effort */ }
         }
 
         /// <summary>
@@ -230,65 +369,124 @@ namespace ArchipelagoIntegration
             ProcessedItemIndex = 0;
             ReplayHistoryOnNextConnect = false;
             ConnectionBlocked = false;
+            ExpectedSlot = null;
+            ExpectedSeed = null;
+            _pendingSlot = null;
+            _pendingSeed = null;
+            _sends.Clear();
+            _resolvingNames.Clear();
+            while (_resolvedNames.TryDequeue(out _)) { }
         }
 
         // ------------------------------------------------------------------ sending
 
-        /// <summary>Send a location check by its AP location ID. Queues for retry on failure.</summary>
+        /// <summary>
+        /// Queue a location check by its AP location ID. Never blocks: the packet is sent from
+        /// the frame tick. The save reconciles checks against server state on reconnect.
+        /// </summary>
         public static void SendLocationCheck(long locationId)
         {
-            if (!IsConnected)
-            {
-                _pendingLocationChecks.Enqueue(locationId);
-                return;
-            }
-            try
-            {
-                _session.Locations.CompleteLocationChecks(locationId);
-            }
-            catch (Exception ex)
-            {
-                Debug.LogError($"[Archipelago] Failed to send location check {locationId}, queued for retry: {ex.Message}");
-                _pendingLocationChecks.Enqueue(locationId);
-            }
+            _sends.EnqueueLocation(locationId);
         }
 
-        /// <summary>Send a location check looked up by name. Resolves to ID and queues for retry on failure.</summary>
+        /// <summary>
+        /// Send a location check looked up by name. The name lookup can wait on the server's
+        /// data package, so it runs on a worker thread and the id is queued when it resolves.
+        /// </summary>
         public static void SendLocationCheck(string locationName)
         {
-            if (!IsConnected) return;
-            try
+            var session = _session;
+            if (!IsConnected || session == null || string.IsNullOrEmpty(locationName)) return;
+            if (!_resolvingNames.Add(locationName)) return;
+            int id = SessionId;
+            Task.Run(() =>
             {
-                var id = _session.Locations.GetLocationIdFromName("Timberborn", locationName);
-                if (id >= 0)
-                    SendLocationCheck(id);
-                else
-                    Debug.LogWarning($"[Archipelago] Unknown location: {locationName}");
+                long locId = -1;
+                try { locId = session.Locations.GetLocationIdFromName("Timberborn", locationName); }
+                catch (Exception ex)
+                {
+                    Debug.LogError($"[Archipelago] Failed to resolve location '{locationName}': {ex.Message}");
+                }
+                _resolvedNames.Enqueue((id, locationName, locId));
+            });
+        }
+
+        /// <summary>Queue goal status without waiting on the socket.</summary>
+        public static void SendGoalCompleted()
+        {
+            _sends.EnqueueGoal();
+        }
+
+        /// <summary>Unsent location checks and goal (queued, in flight or backing off).</summary>
+        public static bool HasUnsentChecks => _sends.HasOutstandingWork;
+
+        /// <summary>
+        /// Issues due sends on the session. Each send is an async packet whose completion is
+        /// reported through a queue, so nothing here waits on the network.
+        /// </summary>
+        private static void PumpSends()
+        {
+            var now = NowMs();
+            if (!IsConnected || _session == null) return;
+            // A failed send in MultiClient can leave a task pending forever. Retire
+            // the socket instead of adding more packets to a stalled send queue.
+            if (!_session.Socket.Connected || _sends.HasExpired(now))
+            {
+                DisconnectWithReason("Connection lost. Reconnect to send pending checks.");
+                return;
             }
-            catch (Exception ex)
+
+            switch (_link.Tick(now))
             {
-                Debug.LogError($"[Archipelago] Failed to resolve location '{locationName}': {ex.Message}");
+                case ApLinkAction.Lost:
+                    // Checks sent into the silence are reconciled with the server on reconnect.
+                    DisconnectWithReason("Connection lost: the server stopped answering. Please reconnect.");
+                    return;
+                case ApLinkAction.Probe:
+                    ProbeServer();
+                    break;
+            }
+
+            while (_sends.TryBegin(now, out var ticket))
+            {
+                _link.Sent();
+                Task task = null;
+                try
+                {
+                    var socket = _session.Socket;
+                    if (!socket.Connected) throw new InvalidOperationException("socket is not open");
+                    task = ticket.Kind == ApSendKind.Goal
+                        ? socket.SendPacketAsync(new StatusUpdatePacket { Status = ArchipelagoClientState.ClientGoal })
+                        : socket.SendPacketAsync(new LocationChecksPacket { Locations = ticket.Locations });
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[Archipelago] Send failed to start, will retry: {ex.Message}");
+                    _sends.Complete(ticket, false, now);
+                    continue;
+                }
+
+                var t = ticket;
+                task.ContinueWith(done =>
+                {
+                    if (done.IsFaulted) { var ignored = done.Exception; }
+                    _sendResults.Enqueue((t, done.Status == TaskStatus.RanToCompletion));
+                }, TaskContinuationOptions.ExecuteSynchronously);
             }
         }
 
-        /// <summary>Notify the server that the goal has been completed. Retries on next tick if it fails.</summary>
-        public static void SendGoalCompleted()
+        /// <summary>Asks for no stored values at all; the server always answers, and nothing changes.</summary>
+        private static void ProbeServer()
         {
-            if (!IsConnected)
-            {
-                _goalPending = true;
-                return;
-            }
             try
             {
-                _session.SetGoalAchieved();
-                _goalPending = false;
-                Debug.Log("[Archipelago] Goal achieved — sent to server.");
+                _session.Socket.SendPacketAsync(new GetPacket { Keys = Array.Empty<string>() })
+                    .ContinueWith(t => { var ignored = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
             }
             catch (Exception ex)
             {
-                Debug.LogError($"[Archipelago] Failed to send goal completion, will retry: {ex.Message}");
-                _goalPending = true;
+                // No answer will come, so the link watch ends the session.
+                Debug.LogWarning($"[Archipelago] Could not ask the server for an answer: {ex.Message}");
             }
         }
 
@@ -326,6 +524,7 @@ namespace ArchipelagoIntegration
             }
         }
 
+
         // ------------------------------------------------------------------ server state queries
 
         /// <summary>Returns all location IDs the server considers checked for this slot.</summary>
@@ -335,31 +534,59 @@ namespace ArchipelagoIntegration
             return _session.Locations.AllLocationsChecked;
         }
 
-        /// <summary>Returns true if the server already considers the goal completed for this slot.</summary>
-        public static bool IsGoalCompleted()
+        /// <summary>
+        /// False from login until the server has said whether this slot already reached its goal
+        /// (or did not answer in time). Received items and goal checks wait for it, so a colony
+        /// on a slot that already won gets no traps and no second victory.
+        /// </summary>
+        public static bool GoalStatusKnown { get; private set; }
+
+        /// <summary>Fired on the main thread once per connect: whether the server has the goal.</summary>
+        public static event Action<bool> OnGoalStatus;
+
+        private const long GoalStatusTimeoutMs = 5000;
+        private static long _goalStatusDeadline;
+        private static readonly ConcurrentQueue<(int Id, bool Answered, bool Completed)> _goalStatusResults = new();
+
+        /// <summary>Asks the server for this slot's status on a worker thread; the frame tick applies it.</summary>
+        private static void RequestGoalStatus()
         {
-            if (_session == null) return false;
-            try
+            var session = _session;
+            int id = SessionId;
+            _goalStatusDeadline = NowMs() + GoalStatusTimeoutMs;
+            Task.Run(async () =>
             {
-                // The AP SDK exposes completion status through RoomState but the
-                // exact API varies by version. Try common approaches via reflection.
-                var roomState = _session.RoomState;
-                var roomType = roomState.GetType();
-
-                // Try GetSlotStatus(int slot) → ArchipelagoClientState
-                var getStatus = roomType.GetMethod("GetSlotStatus");
-                if (getStatus != null)
+                try
                 {
-                    var status = getStatus.Invoke(roomState, new object[] { _session.ConnectionInfo.Slot });
-                    return Convert.ToInt32(status) >= 30; // ClientGoal = 30
+                    var status = await session.DataStorage.GetClientStatusAsync().ConfigureAwait(false);
+                    _goalStatusResults.Enqueue((id, true, status == ArchipelagoClientState.ClientGoal));
                 }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[Archipelago] Could not read the goal status: {ex.Message}");
+                    _goalStatusResults.Enqueue((id, false, false));
+                }
+            });
+        }
 
-                return false;
-            }
-            catch
+        private static void ApplyGoalStatus()
+        {
+            while (_goalStatusResults.TryDequeue(out var result))
             {
-                return false;
+                if (result.Id != SessionId || !IsConnected || GoalStatusKnown) continue;
+                SetGoalStatus(result.Completed);
             }
+            if (IsConnected && !GoalStatusKnown && NowMs() >= _goalStatusDeadline)
+            {
+                Debug.LogWarning("[Archipelago] The server did not report the goal status in time; continuing without it.");
+                SetGoalStatus(false);
+            }
+        }
+
+        private static void SetGoalStatus(bool completed)
+        {
+            GoalStatusKnown = true;
+            OnGoalStatus?.Invoke(completed);
         }
 
         // ------------------------------------------------------------------ log messages
@@ -395,11 +622,12 @@ namespace ArchipelagoIntegration
                 .Build(true));
         }
 
-        // ------------------------------------------------------------------ item queue (main thread)
+        // ------------------------------------------------------------------ frame tick (main thread)
 
         /// <summary>
-        /// Called each frame by ArchipelagoTicker. Drains all queued items and fires
-        /// OnItemReceived for each one that is beyond the already-processed index.
+        /// Called each frame by ArchipelagoTicker, connected or not. Applies finished logins and
+        /// socket closes, fires OnItemReceived for each queued item beyond the processed index,
+        /// applies send completions and issues due sends. Never waits on the network.
         /// </summary>
         internal static void DrainItemQueue()
         {
@@ -408,8 +636,23 @@ namespace ArchipelagoIntegration
                 OnLogMessage?.Invoke(msg);
             }
 
-            while (_pendingItems.TryDequeue(out var item))
+            while (_socketClosed.TryDequeue(out var closed))
             {
+                if (closed.Id != SessionId) continue;
+                DisconnectWithReason($"Disconnected: {closed.Reason}");
+            }
+            while (_connectResults.TryDequeue(out var connectResult))
+                FinishConnect(connectResult);
+            if (_connecting && NowMs() >= _loginDeadline)
+                DisconnectWithReason("Connection timed out. Please reconnect.");
+
+            ApplyGoalStatus();
+
+            // Items wait for a finished login and the goal status (traps are skipped after the goal).
+            while (IsConnected && GoalStatusKnown && _pendingItems.TryDequeue(out var entry))
+            {
+                if (entry.Id != SessionId) continue;
+                var item = entry.Item;
                 try
                 {
                     OnItemReceived?.Invoke(item);
@@ -427,37 +670,33 @@ namespace ArchipelagoIntegration
                 }
             }
 
-            // Retry any pending location checks that failed earlier
-            if (IsConnected && _pendingLocationChecks.Count > 0)
+            while (_resolvedNames.TryDequeue(out var resolved))
             {
-                int retryCount = _pendingLocationChecks.Count;
-                for (int i = 0; i < retryCount; i++)
-                {
-                    var locId = _pendingLocationChecks.Dequeue();
-                    try
-                    {
-                        _session.Locations.CompleteLocationChecks(locId);
-                        Debug.Log($"[Archipelago] Retry succeeded for location {locId}");
-                    }
-                    catch
-                    {
-                        // Still failing — re-queue and stop retrying this frame
-                        _pendingLocationChecks.Enqueue(locId);
-                        break;
-                    }
-                }
+                _resolvingNames.Remove(resolved.Name);
+                if (resolved.Id != SessionId) continue;
+                if (resolved.LocationId >= 0)
+                    SendLocationCheck(resolved.LocationId);
+                else
+                    Debug.LogWarning($"[Archipelago] Unknown location: {resolved.Name}");
             }
 
-            // Retry pending goal completion
-            if (IsConnected && _goalPending)
+            var nowForResults = NowMs();
+            while (_sendResults.TryDequeue(out var result))
             {
-                SendGoalCompleted();
+                if (!_sends.Complete(result.Ticket, result.Success, nowForResults))
+                    continue; // other session or expired attempt
+                if (!result.Success)
+                    Debug.LogWarning("[Archipelago] A send was not accepted by the socket, will retry.");
+                else if (result.Ticket.Kind == ApSendKind.Goal)
+                    Debug.Log("[Archipelago] Goal achieved — sent to server.");
             }
+
+            PumpSends();
         }
 
         // ------------------------------------------------------------------ network callbacks (background thread)
 
-        private static void OnNetworkItemReceived(ReceivedItemsHelper helper)
+        private static void OnNetworkItemReceived(int id, ReceivedItemsHelper helper)
         {
             // Skip items we already applied locally (ProcessedItemIndex is the
             // watermark of items handed to HandleItem successfully — it advances
@@ -469,15 +708,17 @@ namespace ArchipelagoIntegration
                 var info  = helper.DequeueItem();
                 var index = helper.Index - 1; // index of the item we just dequeued
 
-                if (index < ProcessedItemIndex)
+                if (id != SessionId || index < ProcessedItemIndex)
                     continue;
 
-                _pendingItems.Enqueue(new ApItem(info, index, _replayTracker.ClassifyItem()));
+                _pendingItems.Enqueue((id, new ApItem(info, index, _replayTracker.ClassifyItem())));
             }
         }
 
-        private static void OnSocketPacketReceived(ArchipelagoPacketBase packet)
+        private static void OnSocketPacketReceived(int id, ArchipelagoPacketBase packet)
         {
+            if (id != SessionId) return;
+            _link.Heard(NowMs());
             if (packet is ReceivedItemsPacket items && _replayTracker.InHistoryBatch)
             {
                 Debug.Log($"[Archipelago] Connect history: {items.Items?.Length ?? 0} item(s) from index {items.Index}, " +
@@ -488,8 +729,9 @@ namespace ArchipelagoIntegration
             _replayTracker.AfterPacket(packet is ConnectedPacket);
         }
 
-        private static void OnServerMessageReceived(LogMessage message)
+        private static void OnServerMessageReceived(int id, LogMessage message)
         {
+            if (id != SessionId) return;
             _pendingMessages.Enqueue(ToLogEntry(message));
         }
 
@@ -546,13 +788,11 @@ namespace ArchipelagoIntegration
             return builder.Build(ApLogFeedFilter.InvolvesSelf(kind, senderIsSelf, receiverIsSelf, playerIsSelf, mentionsSelf));
         }
 
-        private static void OnSocketClosed(string reason)
+        private static void OnSocketClosed(int id, string reason)
         {
-            IsConnected = false;
-            Debug.LogWarning($"[Archipelago] Connection closed: {reason}");
-            // Marshal to main thread via the next DrainItemQueue call isn't ideal;
-            // fire via the queue mechanism so it's always on main thread.
-            OnConnectionChanged?.Invoke(false, $"Disconnected: {reason}");
+            if (id != SessionId) return;      // a session we already left
+            // UI handlers must not run on the socket thread: the frame tick fires the event.
+            _socketClosed.Enqueue((id, reason));
         }
     }
 }

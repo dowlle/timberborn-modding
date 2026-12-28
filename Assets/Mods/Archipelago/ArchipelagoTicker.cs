@@ -11,9 +11,12 @@ namespace ArchipelagoIntegration
     {
         private void Update()
         {
+            // Always: applies finished logins and socket closes, send completions and retries.
+            // It only reads queues and issues async sends, so it never waits on the network.
+            ArchipelagoManager.DrainItemQueue();
+
             if (ArchipelagoManager.IsConnected)
             {
-                ArchipelagoManager.DrainItemQueue();
                 ApMilestoneTracker.Instance?.CheckMilestones();
                 ApGoalTracker.Instance?.CheckGoals();
             }

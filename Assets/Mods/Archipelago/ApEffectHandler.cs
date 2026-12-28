@@ -41,6 +41,10 @@ namespace ArchipelagoIntegration
         private readonly ArchipelagoSaveData _saveData;
         private readonly EventBus _eventBus;
 
+        // Which boost was applied to which BonusManager; keeps load, PostLoad,
+        // creation events and reconnect replays from stacking a boost twice.
+        private readonly BoostApplicationTracker _boostTracker = new BoostApplicationTracker();
+
         // BaseComponent.GetComponent<T>() open generic method definition — used to
         // look up BaseComponent-derived types (BonusManager, Inventory, …) per-entity.
         // MakeGenericMethod is safe here: GetComponent<T> has no constraints.
@@ -205,6 +209,7 @@ namespace ArchipelagoIntegration
         public void Load()
         {
             Instance = this;
+            _boostTracker.Clear();
             DiscoverBonusIds();
             RunReflectionDryRuns();
             _eventBus.Register(this);
@@ -230,6 +235,35 @@ namespace ArchipelagoIntegration
                 Debug.Log($"[Archipelago] PostLoad: re-applying {_saveData.ActiveBoosts.Count} active boost(s)");
                 foreach (var boostName in _saveData.ActiveBoosts)
                     ApplyBoostToAllEntities(boostName);
+            }
+        }
+
+        /// <summary>
+        /// New beavers (births, adult replacements) and beavers restored from a
+        /// save post CharacterCreatedEvent from Mortal.InitializeEntity. Give each
+        /// one the active beaver boosts; the tracker skips any boost it already has.
+        /// </summary>
+        [OnEvent]
+        public void OnCharacterCreated(Timberborn.Characters.CharacterCreatedEvent characterCreatedEvent)
+        {
+            try
+            {
+                if (_saveData.ActiveBoosts.Count == 0) return;
+                var character = characterCreatedEvent?.Character;
+                if (character == null) return;
+                if (character.GetComponent<Timberborn.Beavers.Beaver>() == null) return;
+                var manager = character.GetComponent<BonusManager>();
+                if (manager == null) return;
+
+                foreach (var boostName in _saveData.ActiveBoosts)
+                {
+                    if (!BoostMapping.TryGetValue(boostName, out var mapping)) continue;
+                    ApplyBonusOnce(manager, boostName, mapping.bonusId, mapping.delta);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[Archipelago] Boost for new beaver failed: {ex.Message}");
             }
         }
 
@@ -1016,7 +1050,7 @@ namespace ArchipelagoIntegration
             if (!BoostMapping.TryGetValue(boostName, out var mapping))
                 return;
 
-            int affected = ApplyBonusToAllEntities(mapping.bonusId, mapping.delta);
+            int affected = ApplyBonusToAllEntities(boostName, mapping.bonusId, mapping.delta);
             Debug.Log($"[Archipelago] Applied boost '{boostName}' to {affected} entities");
             // Grep-friendly summary line — one per boost-apply event (covers
             // both initial activation in HandleBoost and PostLoad re-application).
@@ -1037,7 +1071,7 @@ namespace ArchipelagoIntegration
         /// and use BaseComponent.GetComponent{T}() on each. GetComponent{T} is
         /// unconstrained so MakeGenericMethod is safe.
         /// </summary>
-        private int ApplyBonusToAllEntities(string bonusIdStr, float multiplierDelta)
+        private int ApplyBonusToAllEntities(string boostName, string bonusIdStr, float multiplierDelta)
         {
             EnsureBonusSystemResolved();
 
@@ -1060,8 +1094,18 @@ namespace ArchipelagoIntegration
             {
                 try
                 {
-                    // AddBonus takes (string bonusId, float multiplierDelta)
-                    _addBonusMethod.Invoke(manager, new object[] { bonusIdStr, multiplierDelta });
+                    // Skip managers that already carry this boost (creation event ran first).
+                    if (!_boostTracker.TryMark(manager, boostName)) continue;
+                    try
+                    {
+                        // AddBonus takes (string bonusId, float multiplierDelta)
+                        _addBonusMethod.Invoke(manager, new object[] { bonusIdStr, multiplierDelta });
+                    }
+                    catch
+                    {
+                        _boostTracker.Unmark(manager, boostName);
+                        throw;
+                    }
                     count++;
                 }
                 catch (Exception ex)
@@ -1071,6 +1115,25 @@ namespace ArchipelagoIntegration
             }
 
             return count;
+        }
+
+        /// <summary>
+        /// Adds one boost to one BonusManager unless the tracker says it is already there.
+        /// </summary>
+        private bool ApplyBonusOnce(BonusManager manager, string boostName, string bonusId, float delta)
+        {
+            if (!_boostTracker.TryMark(manager, boostName)) return false;
+            try
+            {
+                manager.AddBonus(bonusId, delta);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _boostTracker.Unmark(manager, boostName);
+                Debug.LogWarning($"[Archipelago] AddBonus('{bonusId}', {delta}) failed on new beaver: {ex.Message}");
+                return false;
+            }
         }
 
         /// <summary>
