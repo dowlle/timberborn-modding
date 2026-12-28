@@ -24,6 +24,9 @@ namespace ArchipelagoIntegration
             // Survived droughts and badtides, counted when each hazard ends
             Bind<HazardSurvivalTracker>().AsSingleton();
 
+            // Verified local Folktails Mine ScrapMetal output, per colony (colony projects)
+            Bind<MineOutputTracker>().AsSingleton();
+
             // Milestone tracking (population, wellbeing, survival, wonder)
             Bind<ApMilestoneTracker>().AsSingleton();
 

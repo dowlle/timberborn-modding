@@ -145,6 +145,8 @@ namespace ArchipelagoIntegration
         /// </summary>
         public void CheckMilestones()
         {
+            SampleColonyProjects();
+
             if (!ArchipelagoManager.IsConnected || _milestones.Count == 0)
                 return;
 
@@ -161,6 +163,28 @@ namespace ArchipelagoIntegration
                     ArchipelagoManager.PostLogMessage($"Milestone: {milestone.Name}");
                     Debug.Log($"[Archipelago] Milestone completed: {milestone.Name}");
                 }
+            }
+        }
+
+        /// <summary>
+        /// Records colony project stock with the existing global resource count. Runs
+        /// whether or not milestones exist or the game is connected; the project state
+        /// throttles itself to about once a second.
+        /// </summary>
+        private double _nextStockPoll;
+        private void SampleColonyProjects()
+        {
+            var projects = _saveData.Projects;
+            if (!projects.Enabled || Time.unscaledTimeAsDouble < _nextStockPoll) return;
+            _nextStockPoll = Time.unscaledTimeAsDouble + 1;
+            var done = projects.Sample(
+                good => _resourceCountingService.GetGlobalResourceCount(good).AllStock,
+                _saveData.ShopCapabilities,
+                Time.unscaledTimeAsDouble);
+            foreach (var id in done)
+            {
+                ArchipelagoManager.PostLogMessage($"Colony project {id} complete");
+                Debug.Log($"[Archipelago] Colony project completed: {id}");
             }
         }
 

@@ -20,6 +20,24 @@ public static class BuildingCompatibilityTests
         Check(!ApBuildingLocations.IsTierUnlocked(2, received), "Forester cannot be skipped");
         received.Add("Blueprint: Forester");
         Check(ApBuildingLocations.IsTierUnlocked(2, received), "Gear production should unlock tier 2");
+        var mine = new HashSet<string>(received) { "Blueprint: Mine", "Blueprint: Tapper's Shack", "Blueprint: Wood Workshop" };
+        var scrap = ApBuildingLocations.ShopCapabilities(mine, true, true, "Folktails");
+        Check(scrap.Contains("Blueprint: Scavenger Flag") && !mine.Contains("Blueprint: Scavenger Flag"), "Mine supplies only a shop capability");
+        Check(!ApBuildingLocations.IsTierUnlocked(3, scrap), "scrap still needs smelting");
+        mine.Add("Blueprint: Smelter");
+        mine.Add("Blueprint: Badwater Pump");
+        mine.Add("Blueprint: Explosives Factory");
+        scrap = ApBuildingLocations.ShopCapabilities(mine, true, true, "Folktails");
+        Check(ApBuildingLocations.IsTierUnlocked(4, scrap) && ApBuildingLocations.HasBuildingPrerequisites("Dynamite", scrap), "working mine covers tier and extra scrap prerequisites");
+        Check(!ApBuildingLocations.IsTierUnlocked(3, ApBuildingLocations.ShopCapabilities(mine, false, true, "Folktails")), "Classic unchanged");
+        Check(!ApBuildingLocations.IsTierUnlocked(3, ApBuildingLocations.ShopCapabilities(mine, true, false, "Folktails")), "stock or blueprint alone cannot prove production");
+        Check(!ApBuildingLocations.ShopCapabilities(mine, true, true, "IronTeeth").Contains("Blueprint: Scavenger Flag"), "Iron Teeth unchanged");
+        foreach (var missing in new[] { "Forester", "Gear Workshop", "Wood Workshop", "Tapper's Shack", "Mine" })
+        {
+            var partial = new HashSet<string>(mine);
+            partial.Remove("Blueprint: " + missing);
+            Check(!ApBuildingLocations.ShopCapabilities(partial, true, true, "Folktails").Contains("Blueprint: Scavenger Flag"), "requires " + missing);
+        }
         // Tier 5 mirrors Rules.tier_blueprints: Folktails bots need Biofuel from the Refinery.
         Check(ApBuildingLocations.GetTierBlueprints(5, "Folktails").Contains("Refinery"), "FT tier 5 needs Refinery");
         Check(!ApBuildingLocations.GetTierBlueprints(5, "IronTeeth").Contains("Refinery"), "IT tier 5 has no Refinery");

@@ -407,10 +407,22 @@ namespace ArchipelagoIntegration
             return ApTier.Tier1; // fallback
         }
 
-        /// <summary>
-        /// Returns true if the given tier is accessible based on received AP items.
-        /// Mirrors the resource-chain predicates in Rules.py.
-        /// </summary>
+        // Only the shop interprets actual mine production as a source of scrap.
+        // Never modify ReceivedItems, unlock the Flag building, or change AP history.
+        internal static HashSet<string> ShopCapabilities(HashSet<string> receivedItems,
+            bool projectsEnabled, bool mineProduced, string faction)
+        {
+            if (!projectsEnabled || !mineProduced || faction != "Folktails"
+                || receivedItems.Contains("Blueprint: Scavenger Flag")
+                || !receivedItems.Contains("Blueprint: Mine")
+                || !receivedItems.Contains("Blueprint: Tapper's Shack")
+                || !receivedItems.Contains("Blueprint: Wood Workshop")
+                || !IsTierUnlocked(ApTier.Tier2, receivedItems, faction))
+                return receivedItems;
+            return new HashSet<string>(receivedItems) { "Blueprint: Scavenger Flag" };
+        }
+
+        /// <summary>Mirrors the resource-chain predicates in Rules.py.</summary>
         public static bool IsTierUnlocked(int tier, HashSet<string> receivedItems,
                                           string faction = "Folktails")
             => IsTierUnlocked((ApTier)tier, receivedItems, faction);

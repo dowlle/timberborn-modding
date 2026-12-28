@@ -32,6 +32,9 @@ namespace ArchipelagoIntegration
         private Label _pendingGoodsLabel;
         private Button _logVisibilityButton;
         private Label _placeholder;
+        private Label _projectsNoticeLabel;
+        private int _lastProjectsRevision = -1;
+        private bool _lastMineVerified;
 
         private VisualElement _branchContainer;
         private readonly Dictionary<string, List<BranchSlotEntry>> _pathSlots = new();
@@ -103,6 +106,17 @@ namespace ArchipelagoIntegration
 
             _branchContainer = _root.Q<VisualElement>("BranchContainer");
             _branchContainer.style.display = DisplayStyle.None;
+
+            // Notice for unsupported or malformed colony project data
+            _projectsNoticeLabel = new Label();
+            _projectsNoticeLabel.AddToClassList("ap-connect__status");
+            _projectsNoticeLabel.style.whiteSpace = WhiteSpace.Normal;
+            _projectsNoticeLabel.style.marginTop = 4;
+            _projectsNoticeLabel.style.display = DisplayStyle.None;
+            statusParent.Insert(statusParent.IndexOf(_logVisibilityButton) + 1, _projectsNoticeLabel);
+
+            // Colony project progress changes without any shop event: poll its revision
+            _root.schedule.Execute(PollProjects).Every(500);
 
             // Show placeholder until layout is available
             _placeholder = new Label("Connect to AP server to load shop...");
@@ -294,6 +308,28 @@ namespace ArchipelagoIntegration
             card.StatusLabel.style.display = DisplayStyle.None;
             card.Container.Add(card.StatusLabel);
 
+            // Colony project progress line (only when a project covers the next slot)
+            card.ProjectLabel = new Label("");
+            card.ProjectLabel.AddToClassList("ap-shop__card-status");
+            card.ProjectLabel.style.whiteSpace = WhiteSpace.Normal;
+            card.ProjectLabel.style.width = Length.Percent(100);
+            card.ProjectLabel.style.display = DisplayStyle.None;
+            card.Container.Add(card.ProjectLabel);
+
+            // Expandable preview of both chapters (Colony Projects, paths A-C)
+            card.DetailButton = new Button(() => OnDetailToggled(path)) { text = "Projects +" };
+            card.DetailButton.AddToClassList("ap-connect__button");
+            card.DetailButton.AddToClassList("ap-connect__button--secondary");
+            card.DetailButton.style.display = DisplayStyle.None;
+            card.Container.Add(card.DetailButton);
+
+            card.DetailLabel = new Label("");
+            card.DetailLabel.AddToClassList("ap-shop__card-status");
+            card.DetailLabel.style.whiteSpace = WhiteSpace.Normal;
+            card.DetailLabel.style.display = DisplayStyle.None;
+            // Both chapters share the full width under the cards.
+            _root.Q<VisualElement>("ShopBody").Add(card.DetailLabel);
+
             // Buy button
             card.BuyButton = new Button(() => OnCardBuyClicked(path)) { text = "Buy" };
             card.BuyButton.AddToClassList("ap-shop__card-buy");
@@ -328,19 +364,37 @@ namespace ArchipelagoIntegration
             return _saveData.CheckedLocations.Contains(entry.Slot.LocationId.ToString());
         }
 
+        /// <summary>
+        /// Open through classic access OR a colony project route (or the B1 fallback).
+        /// Unsupported or malformed project data blocks every purchase and skip.
+        /// Both routes keep the sequential rule: the previous slot must be checked.
+        /// </summary>
         private bool IsBranchSlotAvailable(BranchSlotEntry entry)
         {
+            if (_saveData.Projects.Invalid) return false;
+            if (entry.Index > 0 && (!_saveData.ReceivedItems.Contains("Blueprint: Forester")
+                || !IsBranchSlotChecked(_pathSlots[entry.Path][entry.Index - 1])))
+                return false;
+            return IsClassicAccess(entry) || IsProjectAccess(entry);
+        }
+
+        private bool IsClassicAccess(BranchSlotEntry entry)
+        {
             string faction = ApBuildingLocations.GetFaction();
-            if (!ApBuildingLocations.IsTierUnlocked(entry.Slot.Tier, _saveData.ReceivedItems, faction))
+            var capabilities = _saveData.ShopCapabilities;
+            if (!ApBuildingLocations.IsTierUnlocked(entry.Slot.Tier, capabilities, faction))
                 return false;
-            if (!ApBuildingLocations.HasBuildingPrerequisites(entry.Slot.BuildingName, _saveData.ReceivedItems, faction))
+            if (!ApBuildingLocations.HasBuildingPrerequisites(entry.Slot.BuildingName, capabilities, faction))
                 return false;
 
-            if (entry.Index == 0)
-                return true;
+            return true;
+        }
 
-            var prev = _pathSlots[entry.Path][entry.Index - 1];
-            return IsBranchSlotChecked(prev) && _saveData.ReceivedItems.Contains("Blueprint: Forester");
+        private bool IsProjectAccess(BranchSlotEntry entry)
+        {
+            var projects = _saveData.Projects;
+            return projects.Enabled
+                && projects.Allows(entry.Slot.LocationId, _saveData.ShopCapabilities, _saveData.CheckedLocations);
         }
 
         private bool CanPurchaseBranchSlot(BranchSlotEntry entry)
@@ -359,7 +413,7 @@ namespace ArchipelagoIntegration
                 || IsBranchSlotChecked(_pathSlots[entry.Path][entry.Index - 1]);
             return ApBuildingLocations.DescribeShopLock(
                 entry.Slot.Tier, entry.Slot.BuildingName, entry.Index == 0, previousChecked,
-                entry.Slot.Price, _scienceService.SciencePoints, _saveData.ReceivedItems,
+                entry.Slot.Price, _scienceService.SciencePoints, _saveData.ShopCapabilities,
                 ApBuildingLocations.GetFaction());
         }
 
@@ -384,6 +438,7 @@ namespace ArchipelagoIntegration
 
         private void OnCardSkipClicked(string path)
         {
+            if (!ArchipelagoManager.IsConnected) return;
             var entry = GetNextEntry(path);
             if (entry == null) return;
             if (_saveData.SkipsAvailable <= 0) return;
@@ -397,6 +452,35 @@ namespace ArchipelagoIntegration
             Debug.Log($"[Archipelago] Shop skip: {entry.Path}-{entry.Index + 1} " +
                       $"(loc={entry.Slot.LocationId}, skips remaining={_saveData.SkipsAvailable})");
             RefreshAll();
+        }
+
+        private void OnDetailToggled(string path)
+        {
+            if (!_pathCards.TryGetValue(path, out var card)) return;
+            foreach (var other in _pathCards.Values)
+                if (other != card) other.DetailOpen = false;
+            card.DetailOpen = !card.DetailOpen;
+            RefreshAll();
+        }
+
+        /// <summary>Good ids in project text become the in-game names.</summary>
+        private static string ThemeProjectText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            foreach (var id in new[] { "TreatedPlank", "PineResin", "ScrapMetal", "Water" })
+                text = System.Text.RegularExpressions.Regex.Replace(
+                    text, $@"\b{id}\b", ApEffectHandler.GoodDisplayName(id));
+            return text;
+        }
+
+        private void PollProjects()
+        {
+            int revision = _saveData.Projects.Revision;
+            if (revision == _lastProjectsRevision && _lastMineVerified == MineOutputTracker.Verified) return;
+            _lastMineVerified = MineOutputTracker.Verified;
+            _lastProjectsRevision = revision;
+            if (_root.style.display == DisplayStyle.Flex)
+                RefreshAll();
         }
 
         private void ToggleLogVisibility()
@@ -421,8 +505,20 @@ namespace ArchipelagoIntegration
                 ? $"Connected as {ArchipelagoManager.CurrentSlot}"
                 : "Not connected";
             UpdatePendingGoodsLabel();
+            _lastProjectsRevision = _saveData.Projects.Revision;
 
             if (_pathCards.Count == 0) return;
+
+            var projects = _saveData.Projects;
+            if (projects.Invalid)
+            {
+                _projectsNoticeLabel.text = "Colony projects data is unsupported or malformed. Buying and skipping are off until the seed is updated.";
+                _projectsNoticeLabel.style.display = DisplayStyle.Flex;
+            }
+            else
+            {
+                _projectsNoticeLabel.style.display = DisplayStyle.None;
+            }
 
             if (_skipsLabel != null)
                 _skipsLabel.text = $"Skips: {_saveData.SkipsAvailable}";
@@ -436,9 +532,38 @@ namespace ArchipelagoIntegration
 
                 var next = GetNextEntry(path);
 
+                // Colony project progress for the next slot, and the two-chapter preview.
+                string projectLine = "";
+                string preview = "";
+                if (projects.Enabled)
+                {
+                    if (next != null)
+                        projectLine = ThemeProjectText(projects.Describe(
+                            next.Slot.LocationId, _saveData.ShopCapabilities, _saveData.CheckedLocations));
+                    preview = ThemeProjectText(projects.Preview(
+                        path, _saveData.ShopCapabilities, _saveData.CheckedLocations));
+                    if (preview.Length > 0)
+                    {
+                        string title = path == "A" ? "Wood processing" : path == "B" ? "Water management" : "Scrap collection";
+                        preview = title + "   |   Best stock after unlocks. Each project opens five purchases.\n" + preview;
+                        if (path == "C" && ApBuildingLocations.GetFaction() == "Folktails")
+                            preview += _saveData.ShopCapabilities != _saveData.ReceivedItems
+                                ? "\nMine production verified. It counts as a scrap source in this shop."
+                                : "\nA working Mine can replace the Flag here. Produce scrap while connected with the Mine and wood chain unlocked.";
+                    }
+                }
+                card.ProjectLabel.text = projectLine.Split('|')[0].Trim();
+                card.ProjectLabel.style.display = projectLine.Length > 0 ? DisplayStyle.Flex : DisplayStyle.None;
+                bool hasPreview = preview.Length > 0;
+                card.DetailButton.text = card.DetailOpen ? "Projects -" : "Projects +";
+                card.DetailButton.style.display = hasPreview ? DisplayStyle.Flex : DisplayStyle.None;
+                card.DetailLabel.text = preview;
+                card.DetailLabel.style.display = hasPreview && card.DetailOpen ? DisplayStyle.Flex : DisplayStyle.None;
+
                 if (next == null)
                 {
                     // Path complete
+                    card.ProjectLabel.style.display = DisplayStyle.None;
                     card.BuildingNameLabel.style.display = DisplayStyle.None;
                     card.PriceLabel.style.display = DisplayStyle.None;
                     card.TierLabel.style.display = DisplayStyle.None;
@@ -463,7 +588,10 @@ namespace ArchipelagoIntegration
                     card.BuyButton.style.display = DisplayStyle.Flex;
                     card.BuyButton.SetEnabled(false);
                     card.SkipButton.style.display = DisplayStyle.None;
-                    card.StatusLabel.text = GetLockReason(next);
+                    card.StatusLabel.text = projects.Invalid
+                        ? "Unsupported colony project data"
+                        : (projectLine.Length > 0 ? "Classic route: " : "") + GetLockReason(next);
+                    card.StatusLabel.style.whiteSpace = WhiteSpace.Normal;
                     card.StatusLabel.style.display = DisplayStyle.Flex;
                     card.Container.RemoveFromClassList("ap-shop__path-card--available");
                     card.Container.RemoveFromClassList("ap-shop__path-card--complete");
@@ -486,7 +614,7 @@ namespace ArchipelagoIntegration
                         ? DisplayStyle.Flex : DisplayStyle.None;
                     card.SkipButton.SetEnabled(connected);
                     // Only science can be missing here: "Needs: 120 science".
-                    card.StatusLabel.text = canAfford ? "" : GetLockReason(next);
+                    card.StatusLabel.text = canAfford ? "" : $"Needs {next.Slot.Price} science";
                     card.StatusLabel.style.display = canAfford ? DisplayStyle.None : DisplayStyle.Flex;
                     card.Container.RemoveFromClassList("ap-shop__path-card--locked");
                     card.Container.RemoveFromClassList("ap-shop__path-card--complete");
@@ -659,6 +787,10 @@ namespace ArchipelagoIntegration
             public Label PriceLabel;
             public Label TierLabel;
             public Label StatusLabel;
+            public Label ProjectLabel;
+            public Button DetailButton;
+            public Label DetailLabel;
+            public bool DetailOpen;
             public Button BuyButton;
             public Button SkipButton;
         }

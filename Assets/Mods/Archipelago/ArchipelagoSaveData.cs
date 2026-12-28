@@ -64,6 +64,7 @@ namespace ArchipelagoIntegration
         private static readonly PropertyKey<string> ShopPlacementsKey = new("ShopPlacements");
         private static readonly PropertyKey<string> PendingGoodsKey = new("PendingGoods");
         private static readonly PropertyKey<int> GoodsDeliveryKey = new("GoodsDelivery");
+        private static readonly PropertyKey<string> ColonyProjectsKey = new("ColonyProjects");
 
         /// <summary>Fired when ShopLayout becomes available (from save or slot_data).</summary>
         public static event Action OnShopLayoutAvailable;
@@ -199,6 +200,16 @@ namespace ArchipelagoIntegration
         /// the save has already processed; later items replay into it.
         /// </summary>
         internal PendingGoodsLedger PendingGoods { get; } = new();
+
+        /// <summary>
+        /// Colony Projects shop progression: plan and permanent progress, bound to this
+        /// save's slot and seed. Disabled on classic seeds and on saves that predate it.
+        /// </summary>
+        public ColonyProjects Projects { get; } = new();
+
+        internal HashSet<string> ShopCapabilities =>
+            ApBuildingLocations.ShopCapabilities(ReceivedItems, Projects.Enabled,
+                MineOutputTracker.Verified, ApBuildingLocations.GetFaction());
 
         public ArchipelagoSaveData(ISingletonLoader singletonLoader, FactionService factionService)
         {
@@ -399,6 +410,8 @@ namespace ArchipelagoIntegration
             }
             if (loader.Has(PendingGoodsKey))
                 PendingGoods.Load(loader.Get(PendingGoodsKey));
+            if (loader.Has(ColonyProjectsKey))
+                Projects.Load(loader.Get(ColonyProjectsKey), _savedSlot, _savedSeed);
 
             Debug.Log($"[Archipelago] Loaded save data: ProcessedItemIndex={ArchipelagoManager.ProcessedItemIndex}, " +
                       $"CheckedLocs={CheckedLocations.Count}, ReceivedItems={ReceivedItems.Count}, " +
@@ -474,6 +487,10 @@ namespace ArchipelagoIntegration
             Debug.Log($"[Archipelago] Goods delivery: {GoodsDeliveryOption.Describe(DeliveryMode)} " +
                       $"(slot_data {GoodsDeliveryOption.SlotDataKey}" +
                       $"{(slotData != null && slotData.ContainsKey(GoodsDeliveryOption.SlotDataKey) ? "" : " missing, default")})");
+
+            // Colony projects follow slot_data on every valid connect; progress stays
+            // bound to this save's slot and seed.
+            RefreshColonyProjects(slotData);
 
             // Parse shop layout from slot_data if we don't already have one
             if (ShopLayout == null || ShopLayout.Count == 0)
@@ -786,6 +803,149 @@ namespace ArchipelagoIntegration
                 saver.Set(ShopPlacementsKey, SerializeShopPlacements(ShopPlacements));
             if (!PendingGoods.IsEmpty)
                 saver.Set(PendingGoodsKey, PendingGoods.Serialize());
+            var projects = Projects.Serialize();
+            if (projects.Length > 0)
+                saver.Set(ColonyProjectsKey, projects);
+        }
+
+        // -----------------------------------------------------------------
+        // Colony projects slot_data reader (JSON stays here; ColonyProjects is pure)
+        // -----------------------------------------------------------------
+
+        private void RefreshColonyProjects(Dictionary<string, object> slotData)
+        {
+            if (slotData == null) return;
+            try
+            {
+                var reason = Projects.Refresh(ReadProjectsSlotData(slotData), _savedSlot, _savedSeed);
+                if (reason.Length > 0)
+                    Debug.LogWarning($"[Archipelago] {reason}");
+                else if (Projects.Enabled)
+                    Debug.Log($"[Archipelago] Colony projects on ({Projects.ProjectCount} projects)");
+            }
+            catch (Exception ex)
+            {
+                Projects.Refresh(new ProjectsSlotInput { ShopProgressionPresent = true }, _savedSlot, _savedSeed);
+                Debug.LogWarning($"[Archipelago] Colony projects slot_data unreadable: {ex.Message}");
+            }
+        }
+
+        internal static ProjectsSlotInput ReadProjectsSlotData(Dictionary<string, object> slotData)
+        {
+            var input = new ProjectsSlotInput();
+            if (!slotData.TryGetValue("shop_progression", out var progression))
+                return input;   // classic seed: new keys are omitted
+            input.ShopProgressionPresent = true;
+            input.ShopProgression = AsInteger(progression);
+            if (input.ShopProgression != 1)
+                return input;   // 0 is classic; anything else is rejected by validation
+
+            slotData.TryGetValue("shop_projects_version", out var version);
+            input.Version = AsInteger(version);
+
+            slotData.TryGetValue("shop_projects", out var projectsObj);
+            var arr = AsArray(projectsObj);
+            if (arr == null) return input;
+            input.Projects = new List<ProjectSpec>();
+            foreach (var item in arr)
+                input.Projects.Add(ReadProjectSpec(item as Newtonsoft.Json.Linq.JObject));
+            if (ColonyProjects.Validate(input) == null && !MatchesProjectLayout(input, slotData))
+                input.Projects = null;
+            return input;
+        }
+
+        // A plan may never grant an unrelated purchase, even if its IDs are well formed.
+        private static bool MatchesProjectLayout(ProjectsSlotInput input, Dictionary<string, object> slotData)
+        {
+            if (!slotData.TryGetValue("shop_layout", out var raw) || AsArray(raw) == null ||
+                !slotData.TryGetValue("faction", out var faction)) return false;
+            string race = AsText(faction);
+            if (race != "Folktails" && race != "IronTeeth") return false;
+            var slots = AsArray(raw).OfType<Newtonsoft.Json.Linq.JObject>()
+                .OrderBy(o => AsInteger(o["level"])).ToList();
+            IEnumerable<long> Ids(string path, int tier) => slots
+                .Where(o => AsText(o["path"]) == path && AsInteger(o["tier"]) == tier)
+                .Select(o => AsInteger(o["location_id"]) ?? -1);
+            var ends = new[] { "A", "B", "C", "D" }.Select(path => Ids(path, 2).LastOrDefault());
+            foreach (var p in input.Projects)
+            {
+                if (p.LocationIds.Count != 5 ||
+                    !p.LocationIds.SequenceEqual(Ids(p.Path, 3).Skip(5 * (p.Chapter - 1)).Take(5))) return false;
+                if (p.Id == "B1" && !p.FallbackIds.SequenceEqual(ends)) return false;
+                var required = new HashSet<string> { "Forester", "Gear Workshop" };
+                if (p.Path == "A") required.UnionWith(new[] { "Tapper's Shack", "Wood Workshop" });
+                if (p.Path == "B") required.UnionWith(new[] { "Medium Tank", "Levee", "Floodgate" });
+                if (p.Path == "C" && race == "Folktails") required.Add("Scavenger Flag");
+                if (!required.SetEquals(p.Requires) || required.Count != p.Requires.Count) return false;
+                if (p.Path == "A" && p.GoodId != "PineResin" && p.GoodId != "TreatedPlank" ||
+                    p.Path == "B" && p.GoodId != "Water" || p.Path == "C" && p.GoodId != "ScrapMetal") return false;
+                int[] targets = p.Path == "B"
+                    ? (p.Chapter == 1 ? new[] { 80, 120, 150 } : new[] { 200, 225, 275 })
+                    : (p.Chapter == 1 ? new[] { 8, 12, 15 } : new[] { 24, 30, 35 });
+                if (!targets.Contains(p.Threshold)) return false;
+            }
+            return input.Projects.Where(p => p.Path == "A").Select(p => p.GoodId).Distinct().Count() == 2;
+        }
+
+        private static ProjectSpec ReadProjectSpec(Newtonsoft.Json.Linq.JObject o)
+        {
+            if (o == null) return null;
+            var id = AsText(o["id"]);
+            var path = AsText(o["path"]);
+            var chapter = AsInteger(o["chapter"]);
+            var good = AsText(o["good_id"]);
+            var threshold = AsInteger(o["threshold"]);
+            var locations = AsLongList(o["location_ids"]);
+            var fallback = AsLongList(o["fallback_ids"]);
+            var requires = AsArray(o["requires"])?.Select(t => AsText(t)).ToList();
+            // Anything the reader cannot take as the right type becomes a value validation rejects.
+            if (chapter == null || chapter < 1 || chapter > 2 || threshold == null || threshold < 1 || threshold > int.MaxValue
+                || locations == null || fallback == null || requires == null || requires.Any(r => r == null))
+                return new ProjectSpec { Id = id, Path = path };
+            return new ProjectSpec
+            {
+                Id = id, Path = path, Chapter = (int)chapter.Value, GoodId = good,
+                Threshold = (int)threshold.Value, LocationIds = locations, FallbackIds = fallback, Requires = requires,
+            };
+        }
+
+        private static Newtonsoft.Json.Linq.JArray AsArray(object value)
+        {
+            if (value is Newtonsoft.Json.Linq.JArray arr) return arr;
+            if (value is string str)
+            {
+                try { return Newtonsoft.Json.Linq.JArray.Parse(str); }
+                catch { return null; }
+            }
+            return null;
+        }
+
+        private static long? AsInteger(object value)
+        {
+            if (value is Newtonsoft.Json.Linq.JValue jv) value = jv.Value;
+            if (value is long l) return l;
+            if (value is int i) return i;
+            return null;   // strings, floats, booleans and null are not integers here
+        }
+
+        private static string AsText(object value)
+        {
+            if (value is Newtonsoft.Json.Linq.JValue jv) value = jv.Value;
+            return value as string;
+        }
+
+        private static List<long> AsLongList(object value)
+        {
+            var arr = value as Newtonsoft.Json.Linq.JArray;
+            if (arr == null) return null;
+            var list = new List<long>();
+            foreach (var t in arr)
+            {
+                var n = AsInteger(t);
+                if (n == null) return null;
+                list.Add(n.Value);
+            }
+            return list;
         }
 
         /// <summary>

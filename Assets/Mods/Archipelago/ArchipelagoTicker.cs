@@ -15,9 +15,10 @@ namespace ArchipelagoIntegration
             // It only reads queues and issues async sends, so it never waits on the network.
             ArchipelagoManager.DrainItemQueue();
 
+            // Saved project targets also count stock while the room is offline.
+            ApMilestoneTracker.Instance?.CheckMilestones();
             if (ArchipelagoManager.IsConnected)
             {
-                ApMilestoneTracker.Instance?.CheckMilestones();
                 ApGoalTracker.Instance?.CheckGoals();
             }
 
