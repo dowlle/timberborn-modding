@@ -197,6 +197,9 @@ namespace ArchipelagoIntegration
             ArchipelagoManager.OnConnectionChanged -= OnConnectionChanged;
             _saveData.PendingGoods.Changed -= UpdatePendingGoodsLabel;
             _textInputGuard.ReleaseAll();
+            // The panel root outlives the colony. Left attached, the shop would keep the
+            // whole unloaded colony in memory and make every next load slower.
+            _root?.RemoveFromHierarchy();
         }
 
         /// <summary>Root of the game's UI tree (the shop is reparented there in Load).</summary>
